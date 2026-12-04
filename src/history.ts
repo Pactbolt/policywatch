@@ -3,6 +3,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { canonicalJson, isMissingFile, messageOf, PolicywatchError, sha256 } from './baseline.js';
+import { escapeForTerminal } from './diff.js';
 
 /** The history log can't be read or written. */
 export class HistoryFileError extends PolicywatchError {}
@@ -309,7 +310,8 @@ export interface CheckOptions {
 
 /**
  * Reads a project's whole history log and reports every break in its chain:
- * damaged lines, and entries removed, added, moved or renumbered. It can't tell
+ * damaged lines, entries removed, added, moved or renumbered, and start or
+ * restart entries that don't fit their place or the project. It can't tell
  * when entries were removed from the end, or when the whole log was rewritten
  * with a valid chain: that needs the last hash kept somewhere else. Reads under
  * the lock, so an entry being written is never mistaken for damage.
@@ -325,7 +327,7 @@ export async function checkHistory(
     return { entries: [], problems: [] };
   }
   const text = await withLock(file, options.lock ?? {}, () => readLogText(file));
-  return checkLines(text === undefined || text === '' ? [] : splitLines(text));
+  return checkLines(text === undefined || text === '' ? [] : splitLines(text), project);
 }
 
 async function logExists(file: string): Promise<boolean> {
@@ -343,13 +345,31 @@ async function logExists(file: string): Promise<boolean> {
 /** What comes before the line being checked: a readable entry, a damaged line, or nothing. */
 type Before = { entry: HistoryEntry; line: number } | 'damaged' | 'none';
 
-function checkLines(lines: string[]): HistoryCheck {
+/** What checking one entry needs to know about the whole log. */
+interface LogContext {
+  project: string;
+  lines: string[];
+  /** The line each readable entry is on, by its hash, so a broken link can say where it really leads. */
+  lineOfHash: Map<string, number>;
+}
+
+/** What a `history-started` entry records. */
+const StartDataSchema = z.strictObject({ projectDir: z.string() });
+
+/** What a `history-restarted` entry records about the damaged line before it. */
+const RestartDataSchema = z.strictObject({
+  projectDir: z.string(),
+  damagedLine: z.number().int().positive(),
+  problem: z.string(),
+  damagedLineHash: HashSchema,
+});
+
+function checkLines(lines: string[], project: string): HistoryCheck {
   const parsed = lines.map(parseEntry);
-  // Where each readable entry is, so a broken link can say where it really leads.
-  const lineOfHash = new Map<string, number>();
+  const log: LogContext = { project, lines, lineOfHash: new Map() };
   for (const [index, result] of parsed.entries()) {
     if ('entry' in result) {
-      lineOfHash.set(result.entry.hash, index + 1);
+      log.lineOfHash.set(result.entry.hash, index + 1);
     }
   }
   const entries: HistoryEntry[] = [];
@@ -362,7 +382,7 @@ function checkLines(lines: string[]): HistoryCheck {
       before = 'damaged';
       continue;
     }
-    const message = chainProblem(result.entry, line, before, lineOfHash);
+    const message = chainProblem(result.entry, line, before, log);
     if (message !== undefined) {
       problems.push({ line, message });
     }
@@ -374,26 +394,15 @@ function checkLines(lines: string[]): HistoryCheck {
 }
 
 /** What is wrong with how an entry continues the log, if anything. */
-function chainProblem(
-  entry: HistoryEntry,
-  line: number,
-  before: Before,
-  lineOfHash: Map<string, number>,
-): string | undefined {
+function chainProblem(entry: HistoryEntry, line: number, before: Before, log: LogContext): string | undefined {
   if (entry.type === 'history-started') {
-    if (before !== 'none') {
-      return `line ${line} starts a new log in the middle of this one`;
-    }
-    if (entry.seq !== 0) {
-      return `line 1 starts the log, but is numbered ${entry.seq}, not 0`;
-    }
-    return entry.prev === null ? undefined : 'line 1 starts the log, but links to an earlier entry';
+    return startProblem(entry, line, before, log.project);
   }
   if (before === 'none') {
     return `line 1 is a "${entry.type}" entry, but a log must begin with "history-started"`;
   }
   if (entry.type === 'history-restarted') {
-    return undefined; // A restart begins a new chain after a damaged line.
+    return restartProblem(entry, line, before, log);
   }
   if (before === 'damaged') {
     // A crash only damages the last line, and the next write restarts after it.
@@ -406,7 +415,7 @@ function chainProblem(
     return `line ${line} begins a new chain, but only "history-started" and "history-restarted" may`;
   }
   if (entry.prev !== before.entry.hash) {
-    const from = lineOfHash.get(entry.prev);
+    const from = log.lineOfHash.get(entry.prev);
     return from === undefined
       ? `line ${line} continues from an entry that is missing`
       : `line ${line} continues from line ${from}, not line ${before.line}: ` +
@@ -416,6 +425,87 @@ function chainProblem(
     return `line ${line} is numbered ${entry.seq}, but the entry before it is numbered ${before.entry.seq}`;
   }
   return undefined;
+}
+
+function startProblem(entry: HistoryEntry, line: number, before: Before, project: string): string | undefined {
+  if (before !== 'none') {
+    return `line ${line} starts a new log in the middle of this one`;
+  }
+  const details = openingDetails(entry, line, StartDataSchema, project);
+  if ('problem' in details) {
+    return details.problem;
+  }
+  if (entry.seq !== 0) {
+    return `line 1 starts the log, but is numbered ${entry.seq}, not 0`;
+  }
+  return entry.prev === null ? undefined : 'line 1 starts the log, but links to an earlier entry';
+}
+
+/**
+ * `appendEvent` writes a restart only straight after a damaged last line,
+ * numbered by its position and recording that line's hash. A restart that
+ * doesn't fit means lines before it were changed, added or removed. Which
+ * problem a broken restart reports first is fixed, so the same log always
+ * reads the same way.
+ */
+function restartProblem(
+  entry: HistoryEntry,
+  line: number,
+  before: Exclude<Before, 'none'>,
+  log: LogContext,
+): string | undefined {
+  const details = openingDetails(entry, line, RestartDataSchema, log.project);
+  if ('problem' in details) {
+    return details.problem;
+  }
+  const { damagedLine, damagedLineHash } = details.data;
+  const previous = line - 1;
+  if (entry.seq !== previous) {
+    return (
+      `line ${line} restarts the log, but is numbered ${entry.seq}, not ${previous}, ` +
+      'so lines before it were added or removed'
+    );
+  }
+  if (entry.prev !== null) {
+    return `line ${line} restarts the log, but links to an earlier entry`;
+  }
+  if (damagedLine !== previous) {
+    return `line ${line} says line ${damagedLine} was damaged, but it follows line ${previous}`;
+  }
+  if (before !== 'damaged') {
+    return `line ${line} restarts the log after line ${previous}, which isn't damaged`;
+  }
+  if (sha256(log.lines[previous - 1] ?? '') !== damagedLineHash) {
+    return (
+      `line ${line} records different text for the damaged line ${previous}, ` +
+      `so line ${previous} was changed after line ${line} was written`
+    );
+  }
+  return undefined;
+}
+
+/** A start or restart entry's details, checked against the project, or what is wrong with them. */
+function openingDetails<T extends { projectDir: string }>(
+  entry: HistoryEntry,
+  line: number,
+  schema: z.ZodType<T>,
+  project: string,
+): { data: T } | { problem: string } {
+  const result = schema.safeParse(entry.data);
+  if (!result.success) {
+    return { problem: `line ${line} is a "${entry.type}" entry with missing or malformed details` };
+  }
+  if (result.data.projectDir !== project) {
+    return {
+      problem: `line ${line} belongs to the log for ${quoted(result.data.projectDir)}, not ${quoted(project)}`,
+    };
+  }
+  return { data: result.data };
+}
+
+/** Text for a message, quoted, with anything a terminal could act on made visible. */
+function quoted(text: string): string {
+  return escapeForTerminal(JSON.stringify(text));
 }
 
 /** One line of the log, read and checked, or what is wrong with it. */

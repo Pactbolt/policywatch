@@ -6,6 +6,7 @@ import { once } from 'node:events';
 import {
   appendFile,
   chmod,
+  copyFile,
   lstat,
   lutimes,
   mkdir,
@@ -802,4 +803,268 @@ test('a log path that is a folder fails with HistoryFileError when checked', asy
     name: 'HistoryFileError',
     message: /Could not read .*\.jsonl/,
   });
+});
+
+// checkHistory: start and restart entries
+
+const CUT_OFF = '{"cut off';
+const OTHER_PROJECT = '/projects/other';
+const CUT_OFF_PROBLEM = { line: 3, message: 'line 3 is not valid JSON' };
+
+/** A log restarted after a crash: a start, an event, the cut-off line 3, and the restart on line 4. */
+async function restartLog(t: TestContext) {
+  const { stateDir, file } = await logOf(t, 1);
+  await appendFile(file, CUT_OFF);
+  await appendEvent(stateDir, PROJECT, EVENT, at);
+  const lines = linesOf(await readFile(file, 'utf8')).slice(0, 4);
+  await writeLines(file, lines);
+  return { stateDir, file, lines };
+}
+
+type DataChange = (data: Record<string, unknown>) => Record<string, unknown>;
+
+/** An entry's line with its data changed and its hash recomputed. */
+function resealedData(text: string, change: DataChange): string {
+  return resealed(text, { data: change(HistoryEntrySchema.parse(JSON.parse(text)).data) });
+}
+
+const without =
+  (key: string): DataChange =>
+  (data) =>
+    Object.fromEntries(Object.entries(data).filter(([name]) => name !== key));
+
+const setTo =
+  (key: string, value: unknown): DataChange =>
+  (data) => ({ ...data, [key]: value });
+
+function hashOf(text: string): string {
+  return HistoryEntrySchema.parse(JSON.parse(text)).hash;
+}
+
+test('a log restarted twice reports only its two damaged lines', async (t) => {
+  const { stateDir, file } = await logOf(t, 1);
+  await appendFile(file, 'not json\n');
+  await appendEvent(stateDir, PROJECT, EVENT, at);
+  await appendFile(file, CUT_OFF);
+  await appendEvent(stateDir, PROJECT, EVENT, at);
+  assert.deepEqual(await problemsOf(stateDir), [
+    { line: 3, message: 'line 3 is not valid JSON' },
+    { line: 6, message: 'line 6 is not valid JSON' },
+  ]);
+});
+
+test('a log whose first line was damaged, then restarted, reports only that line', async (t) => {
+  const stateDir = await tempDir(t);
+  const file = historyPath(stateDir, PROJECT);
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, 'garbage');
+  await appendEvent(stateDir, PROJECT, EVENT, at);
+  assert.deepEqual(await problemsOf(stateDir), [{ line: 1, message: 'line 1 is not valid JSON' }]);
+});
+
+/** Ways the last line of a two-line log can be damaged before a restart, and the problem each leaves. */
+const RESTARTED_DAMAGE: { name: string; damage: (file: string) => Promise<void>; line: number; problem: string }[] = [
+  { name: 'cut off', damage: (file) => appendFile(file, CUT_OFF), line: 3, problem: 'is not valid JSON' },
+  { name: 'left empty', damage: (file) => appendFile(file, '\n'), line: 3, problem: 'is empty' },
+  {
+    name: 'not valid UTF-8',
+    damage: (file) => appendFile(file, Buffer.from([0x7b, 0xff, 0xfe])),
+    line: 3,
+    problem: 'is not valid JSON',
+  },
+  {
+    name: 'an entry edited so it no longer matches its hash',
+    damage: async (file) => writeFile(file, (await readFile(file, 'utf8')).replace('"i":0', '"i":9')),
+    line: 2,
+    problem: "doesn't match its hash",
+  },
+];
+
+for (const { name, damage, line: damagedLine, problem } of RESTARTED_DAMAGE) {
+  test(`a restart after a last line ${name} passes, and only the damaged line is reported`, async (t) => {
+    const { stateDir, file } = await logOf(t, 1);
+    await damage(file);
+    await appendEvent(stateDir, PROJECT, EVENT, at);
+    assert.deepEqual(await problemsOf(stateDir), [
+      { line: damagedLine, message: `line ${damagedLine} ${problem}` },
+    ]);
+  });
+}
+
+test('a restart after a line that is not damaged is reported, as when the damaged line is repaired', async (t) => {
+  const { stateDir, file, lines } = await restartLog(t);
+  const event = lines[1] ?? '';
+  lines[2] = resealed(event, { seq: 2, prev: hashOf(event) });
+  await writeLines(file, lines);
+  assert.deepEqual(await problemsOf(stateDir), [
+    { line: 4, message: "line 4 restarts the log after line 3, which isn't damaged" },
+  ]);
+});
+
+test('a damaged line changed after its restart was written is reported at the restart', async (t) => {
+  const { stateDir, file, lines } = await restartLog(t);
+  lines[2] = '{"cut off, then changed';
+  await writeLines(file, lines);
+  assert.deepEqual(await problemsOf(stateDir), [
+    CUT_OFF_PROBLEM,
+    {
+      line: 4,
+      message: 'line 4 records different text for the damaged line 3, so line 3 was changed after line 4 was written',
+    },
+  ]);
+});
+
+test('a restart naming a damaged line other than the one before it is reported', async (t) => {
+  const { stateDir, file, lines } = await restartLog(t);
+  lines[3] = resealedData(lines[3] ?? '', setTo('damagedLine', 2));
+  await writeLines(file, lines);
+  assert.deepEqual(await problemsOf(stateDir), [
+    CUT_OFF_PROBLEM,
+    { line: 4, message: 'line 4 says line 2 was damaged, but it follows line 3' },
+  ]);
+});
+
+test('a restart numbered other than its position is reported, as when lines before it are removed', async (t) => {
+  const { stateDir, file, lines } = await restartLog(t);
+  lines.splice(1, 1);
+  await writeLines(file, lines);
+  assert.deepEqual(await problemsOf(stateDir), [
+    { line: 2, message: 'line 2 is not valid JSON' },
+    {
+      line: 3,
+      message: 'line 3 restarts the log, but is numbered 3, not 2, so lines before it were added or removed',
+    },
+  ]);
+});
+
+test('a restart linked to an earlier entry is reported', async (t) => {
+  const { stateDir, file, lines } = await restartLog(t);
+  lines[3] = resealed(lines[3] ?? '', { prev: hashOf(lines[1] ?? '') });
+  await writeLines(file, lines);
+  assert.deepEqual(await problemsOf(stateDir), [
+    CUT_OFF_PROBLEM,
+    { line: 4, message: 'line 4 restarts the log, but links to an earlier entry' },
+  ]);
+});
+
+/** Restart details a restart written by `appendEvent` never has. */
+const MALFORMED_RESTART_DATA: [string, DataChange][] = [
+  ['no projectDir', without('projectDir')],
+  ['no damagedLine', without('damagedLine')],
+  ['no problem', without('problem')],
+  ['no damagedLineHash', without('damagedLineHash')],
+  ['a projectDir that is not text', setTo('projectDir', 5)],
+  ['a damagedLine that is text', setTo('damagedLine', '3')],
+  ['a damagedLine of 0', setTo('damagedLine', 0)],
+  ['a fractional damagedLine', setTo('damagedLine', 2.5)],
+  ['a problem that is not text', setTo('problem', 5)],
+  ['a damagedLineHash that is not a hash', setTo('damagedLineHash', 'abc')],
+  ['an extra key', setTo('extra', true)],
+];
+
+for (const [name, change] of MALFORMED_RESTART_DATA) {
+  test(`a restart with ${name} is reported`, async (t) => {
+    const { stateDir, file, lines } = await restartLog(t);
+    lines[3] = resealedData(lines[3] ?? '', change);
+    await writeLines(file, lines);
+    assert.deepEqual(await problemsOf(stateDir), [
+      CUT_OFF_PROBLEM,
+      { line: 4, message: 'line 4 is a "history-restarted" entry with missing or malformed details' },
+    ]);
+  });
+}
+
+test('a log that begins with a restart is reported once: it must begin with history-started', async (t) => {
+  const { stateDir, file, lines } = await restartLog(t);
+  await writeLines(file, lines.slice(3));
+  assert.deepEqual(await problemsOf(stateDir), [
+    { line: 1, message: 'line 1 is a "history-restarted" entry, but a log must begin with "history-started"' },
+  ]);
+});
+
+test('a log copied from another project is reported on its first line', async (t) => {
+  const stateDir = await tempDir(t);
+  await appendEvent(stateDir, OTHER_PROJECT, EVENT, at);
+  await appendEvent(stateDir, OTHER_PROJECT, EVENT, at);
+  await copyFile(historyPath(stateDir, OTHER_PROJECT), historyPath(stateDir, PROJECT));
+  assert.deepEqual(await problemsOf(stateDir), [
+    { line: 1, message: 'line 1 belongs to the log for "/projects/other", not "/projects/demo"' },
+  ]);
+});
+
+test('a restart for another project is reported', async (t) => {
+  const { stateDir, file, lines } = await restartLog(t);
+  lines[3] = resealedData(lines[3] ?? '', setTo('projectDir', OTHER_PROJECT));
+  await writeLines(file, lines);
+  assert.deepEqual(await problemsOf(stateDir), [
+    CUT_OFF_PROBLEM,
+    { line: 4, message: 'line 4 belongs to the log for "/projects/other", not "/projects/demo"' },
+  ]);
+});
+
+test('a project path from the log is quoted, with terminal codes made visible', async (t) => {
+  const { stateDir, file, lines } = await logOf(t, 1);
+  await writeLines(file, [resealedData(lines[0] ?? '', setTo('projectDir', '/projects/\u001b[2J\u009bother'))]);
+  assert.deepEqual(await problemsOf(stateDir), [
+    { line: 1, message: 'line 1 belongs to the log for "/projects/\\u001b[2J\\u009bother", not "/projects/demo"' },
+  ]);
+});
+
+/** Start details a start written by `appendEvent` never has. */
+const MALFORMED_START_DATA: [string, DataChange][] = [
+  ['no projectDir', without('projectDir')],
+  ['a projectDir that is not text', setTo('projectDir', 5)],
+  ['an extra key', setTo('extra', true)],
+];
+
+for (const [name, change] of MALFORMED_START_DATA) {
+  test(`a start entry with ${name} is reported`, async (t) => {
+    const { stateDir, file, lines } = await logOf(t, 1);
+    await writeLines(file, [resealedData(lines[0] ?? '', change)]);
+    assert.deepEqual(await problemsOf(stateDir), [
+      { line: 1, message: 'line 1 is a "history-started" entry with missing or malformed details' },
+    ]);
+  });
+}
+
+test('a restart with several faults is reported once, for the first fault in a fixed order', async (t) => {
+  const { stateDir, file, lines } = await restartLog(t);
+  const restart = lines[3] ?? '';
+  const faults: { add: (text: string) => string; message: string }[] = [
+    {
+      add: (text) => resealedData(text, setTo('extra', true)),
+      message: 'line 4 is a "history-restarted" entry with missing or malformed details',
+    },
+    {
+      add: (text) => resealedData(text, setTo('projectDir', OTHER_PROJECT)),
+      message: 'line 4 belongs to the log for "/projects/other", not "/projects/demo"',
+    },
+    {
+      add: (text) => resealed(text, { seq: 9 }),
+      message: 'line 4 restarts the log, but is numbered 9, not 3, so lines before it were added or removed',
+    },
+    {
+      add: (text) => resealed(text, { prev: hashOf(lines[1] ?? '') }),
+      message: 'line 4 restarts the log, but links to an earlier entry',
+    },
+    {
+      add: (text) => resealedData(text, setTo('damagedLine', 1)),
+      message: 'line 4 says line 1 was damaged, but it follows line 3',
+    },
+  ];
+  lines[2] = '{"cut off, then changed';
+  // Each pass leaves out one more fault from the front, so the one now first is what is reported.
+  for (const [index, { message }] of faults.entries()) {
+    const faulty = faults.slice(index).reduce((text, fault) => fault.add(text), restart);
+    await writeLines(file, [...lines.slice(0, 3), faulty]);
+    assert.deepEqual(await problemsOf(stateDir), [CUT_OFF_PROBLEM, { line: 4, message }], `pass ${index + 1}`);
+  }
+  await writeLines(file, lines);
+  assert.deepEqual(await problemsOf(stateDir), [
+    CUT_OFF_PROBLEM,
+    {
+      line: 4,
+      message: 'line 4 records different text for the damaged line 3, so line 3 was changed after line 4 was written',
+    },
+  ]);
 });
