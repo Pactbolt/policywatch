@@ -7,6 +7,7 @@ import {
   BaselineFileError,
   BaselineMissingError,
   baselinePath,
+  canonicalJson,
   PolicywatchError,
   readBaseline,
   readSettingsIfPresent,
@@ -31,12 +32,14 @@ import { appendEvent, type HistoryEvent } from './history.js';
 import type { Permissions, Settings } from './types.js';
 
 /**
- * What one check of the settings file against the baseline found. An ok
- * result lists the deny and ask rules the baseline doesn't protect yet.
+ * What one check of the settings file against the baseline found. Ok and
+ * drift results carry the permissions block exactly as read, or undefined
+ * when the file or its block is missing. An ok result lists the deny and ask
+ * rules the baseline doesn't protect yet.
  */
 export type CheckResult =
-  | { kind: 'ok'; unprotected: UnprotectedRule[] }
-  | { kind: 'drift'; findings: DriftFinding[]; settingsDeleted: boolean }
+  | { kind: 'ok'; permissions: Permissions | undefined; unprotected: UnprotectedRule[] }
+  | { kind: 'drift'; permissions: Permissions | undefined; findings: DriftFinding[]; settingsDeleted: boolean }
   | { kind: 'invalid-settings'; reason: string };
 
 /** A check result that needs the user's attention. */
@@ -105,6 +108,16 @@ export function settingsRestored(
 }
 
 /**
+ * The event for a check of the settings file in watch: what it found, and the
+ * permissions block it read, or null when there was none. An unreadable file's
+ * reason is left out, since a parse error can quote the file's text.
+ */
+export function settingsChecked(result: CheckResult): HistoryEvent {
+  const permissions = result.kind === 'invalid-settings' ? undefined : result.permissions;
+  return { type: 'settings-checked', data: { result: result.kind, permissions: permissions ?? null } };
+}
+
+/**
  * Compares the settings file with the baseline. A deleted file counts as an
  * empty one, so its deny and ask rules show as removed. A file that can't be
  * parsed is its own problem, since Claude Code may not be applying it.
@@ -119,12 +132,13 @@ export async function checkSettings(baseline: Baseline, settingsFile: string): P
     }
     throw error;
   }
-  const current = settings?.permissions ?? {};
+  const permissions = settings?.permissions;
+  const current = permissions ?? {};
   const findings = findDrift(baseline.permissions, current);
   if (findings.length === 0) {
-    return { kind: 'ok', unprotected: findUnprotectedRules(baseline.permissions, current) };
+    return { kind: 'ok', permissions, unprotected: findUnprotectedRules(baseline.permissions, current) };
   }
-  return { kind: 'drift', findings, settingsDeleted: settings === undefined };
+  return { kind: 'drift', permissions, findings, settingsDeleted: settings === undefined };
 }
 
 /**
@@ -136,9 +150,11 @@ export async function checkSettings(baseline: Baseline, settingsFile: string): P
  * after the last change to either file. Keys: r reverts, a accepts, l reviews
  * and loads a baseline file changed elsewhere, q or Ctrl+C quits.
  *
- * Records in the history log when it starts, with the baseline it loaded, and
- * when it stops, by key or signal. If an entry can't be recorded it says so
- * and keeps watching, then exits 1, so the gap in the log isn't missed.
+ * Records in the history log when it starts, with the baseline it loaded;
+ * the permissions each check finds, unless they and the result are the same as
+ * the last check's; and when it stops, by key or signal. If an entry can't be
+ * recorded it says so and keeps watching, then exits 1, so the gap in the log
+ * isn't missed.
  */
 export async function watchProject(projectDir: string, stateDir: string): Promise<FSWatcher> {
   let baseline = await readBaseline(projectDir, stateDir);
@@ -159,6 +175,20 @@ export async function watchProject(projectDir: string, stateDir: string): Promis
     return recorded;
   }
 
+  /** The data of the last settings check watch tried to record, in canonical form. */
+  let lastCheck: string | undefined;
+
+  /** Records a settings check, unless it found the same as the last one: key order doesn't count. */
+  async function recordCheck(result: CheckResult): Promise<void> {
+    const event = settingsChecked(result);
+    const data = canonicalJson(event.data);
+    if (data === lastCheck) {
+      return;
+    }
+    lastCheck = data;
+    await record(event, 'The settings were checked');
+  }
+
   /**
    * Prints the current state if it changed. A new alert clears the screen,
    * unless what is on it must stay: a key action's messages, or an error.
@@ -171,6 +201,8 @@ export async function watchProject(projectDir: string, stateDir: string): Promis
       }
     }
     const result = await checkSettings(baseline, settingsFile);
+    // Recorded even when the screen stays the same, as for a removed allow rule.
+    await recordCheck(result);
     const alerts = [
       ...(baselineChanged ? [formatTamperAlert(baselineFile)] : []),
       ...(result.kind === 'ok' ? [] : [formatAlert(result)]),

@@ -684,6 +684,20 @@ async function watchEntriesOf(home: string, project: string) {
   return entries.slice(2).map(({ type, data }) => ({ type, data }));
 }
 
+/** Waits until the project's history log holds `count` entries, for a change that doesn't show on screen. */
+async function waitForEntries(home: string, project: string, count: number): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while ((await historyOf(home, project)).entries.length < count) {
+    if (Date.now() > deadline) {
+      assert.fail(`The history log never reached ${count} entries`);
+    }
+    await delay(20);
+  }
+}
+
+/** What watch records when it starts in a project from `initProject`: settings that match the baseline. */
+const STARTUP_CHECK = { type: 'settings-checked', data: { result: 'ok', permissions: BASELINE_PERMISSIONS } };
+
 test('watch records the baseline it loaded when it starts, and q records that it stopped', async (t) => {
   const { home, project } = await initProject(t);
   const watch = startWatch(t, project, home);
@@ -693,6 +707,7 @@ test('watch records the baseline it loaded when it starts, and q records that it
   assert.equal(await watch.waitForExit(), 0);
   assert.deepEqual(await watchEntriesOf(home, project), [
     { type: 'watch-started', data: { permissions: BASELINE_PERMISSIONS } },
+    STARTUP_CHECK,
     { type: 'watch-stopped', data: { by: 'q' } },
   ]);
 });
@@ -726,6 +741,7 @@ for (const [signal, code] of STOP_SIGNALS) {
     assert.equal(await watch.kill(signal), code);
     assert.deepEqual(await watchEntriesOf(home, project), [
       { type: 'watch-started', data: { permissions: BASELINE_PERMISSIONS } },
+      STARTUP_CHECK,
       { type: 'watch-stopped', data: { by: signal } },
     ]);
   });
@@ -753,7 +769,10 @@ for (const [first, second] of SECOND_STOPS) {
     }
     await delay(300);
     assert.equal(await watch.kill(second), null, 'watch should end by the signal, without an exit code');
-    assert.equal((await watchEntriesOf(home, project)).at(-1)?.type, 'watch-started');
+    assert.deepEqual(
+      (await watchEntriesOf(home, project)).map(({ type }) => type),
+      ['watch-started', 'settings-checked'],
+    );
   });
 }
 
@@ -772,6 +791,74 @@ test('watch ignores changes made while it is stopping', async (t) => {
   assert.equal(await watch.waitForExit(), 0);
   assert.doesNotMatch(watch.output(), /Policy Drift Detected/);
   assert.equal((await watchEntriesOf(home, project)).at(-1)?.type, 'watch-stopped');
+});
+
+/** A project whose settings and baseline hold `permissions`, under a temporary HOME. */
+async function projectWith(t: TestContext, permissions: Record<string, unknown>) {
+  const created = await newProject(t, JSON.stringify({ permissions }));
+  assert.equal(runCli(['init'], { cwd: created.project, home: created.home }).status, 0);
+  return created;
+}
+
+test('watch records the permissions it finds at the start and after each change, with what it found', async (t) => {
+  const { home, project, settingsFile } = await projectWith(t, EVERY_KIND.permissions);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+
+  // Removing an allow rule only tightens the rules, so the screen stays the same, but it is still recorded.
+  const { allow, deny, ask } = EVERY_KIND.permissions;
+  await writeFile(settingsFile, JSON.stringify({ permissions: { deny, ask } }));
+  await waitForEntries(home, project, 5);
+  await writeFile(settingsFile, JSON.stringify({ permissions: { allow, deny } }));
+  await watch.waitFor(/Policy Drift Detected/);
+  await writeFile(settingsFile, MARKER);
+  await watch.waitFor(/can't be read/);
+  await rm(settingsFile);
+  await watch.waitFor(/was deleted/);
+
+  assert.deepEqual(await quitWatch(watch, home, project), [
+    { type: 'watch-started', data: { permissions: EVERY_KIND.permissions } },
+    { type: 'settings-checked', data: { result: 'ok', permissions: EVERY_KIND.permissions } },
+    { type: 'settings-checked', data: { result: 'ok', permissions: { deny, ask } } },
+    { type: 'settings-checked', data: { result: 'drift', permissions: { allow, deny } } },
+    { type: 'settings-checked', data: { result: 'invalid-settings', permissions: null } },
+    { type: 'settings-checked', data: { result: 'drift', permissions: null } },
+    { type: 'watch-stopped', data: { by: 'q' } },
+  ]);
+  assert.ok(!(await readFile(await historyFileOf(home, project), 'utf8')).includes(MARKER));
+});
+
+test('watch records a set of permissions once, however often the file is rewritten without changing them', async (t) => {
+  // Keys policywatch doesn't know yet keep the order the file gives them, so they can change order.
+  const permissions = { ...EVERY_KIND.permissions, futureA: true, futureB: true };
+  const { home, project, settingsFile } = await projectWith(t, permissions);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+
+  // The same text again, then the same rules with their keys in another order and an env setting added.
+  // Each pause lets watch check the file before the next write.
+  const { allow, deny, ask, futureA, futureB } = permissions;
+  await writeFile(settingsFile, JSON.stringify({ permissions }));
+  await delay(300);
+  await writeFile(
+    settingsFile,
+    JSON.stringify({ env: { EXAMPLE: MARKER }, permissions: { futureB, futureA, ask, deny, allow } }),
+  );
+  await delay(300);
+  // Drift, then back to the first rules: a return to an earlier set is a change, so it is recorded.
+  await writeFile(settingsFile, JSON.stringify({ permissions: { allow, deny } }));
+  await watch.waitFor(/Policy Drift Detected/);
+  await writeFile(settingsFile, JSON.stringify({ permissions }));
+  await watch.waitFor(/Settings match the baseline/);
+
+  assert.deepEqual(await quitWatch(watch, home, project), [
+    { type: 'watch-started', data: { permissions } },
+    { type: 'settings-checked', data: { result: 'ok', permissions } },
+    { type: 'settings-checked', data: { result: 'drift', permissions: { allow, deny } } },
+    { type: 'settings-checked', data: { result: 'ok', permissions } },
+    { type: 'watch-stopped', data: { by: 'q' } },
+  ]);
+  assert.ok(!(await readFile(await historyFileOf(home, project), 'utf8')).includes(MARKER));
 });
 
 test('watch without a baseline creates no history log', async (t) => {
@@ -837,9 +924,9 @@ test('r in watch records the rules it restored and the block it replaced, and no
   const entries = await quitWatch(watch, home, project);
   assert.deepEqual(
     entries.map(({ type }) => type),
-    ['watch-started', 'settings-restored', 'watch-stopped'],
+    ['watch-started', 'settings-checked', 'settings-checked', 'settings-restored', 'settings-checked', 'watch-stopped'],
   );
-  assert.deepEqual(entries[1]?.data, {
+  assert.deepEqual(entries[3]?.data, {
     via: 'watch',
     permissions: BASELINE_PERMISSIONS,
     replaced: { allow: ['Bash(*)'] },
@@ -858,7 +945,7 @@ test('r in watch on a corrupted settings file records that it was corrupted, but
   watch.press('r');
   await watch.waitFor(/Restored the baseline permissions/);
   const entries = await quitWatch(watch, home, project);
-  assert.deepEqual(entries[1], {
+  assert.deepEqual(entries[3], {
     type: 'settings-restored',
     data: { via: 'watch', permissions: BASELINE_PERMISSIONS, replaced: null, corrupted: true },
   });
@@ -875,11 +962,12 @@ test('a in watch records the baseline it saved', async (t) => {
   watch.press('a');
   await watch.waitFor(/Baseline updated\./);
   const entries = await quitWatch(watch, home, project);
+  // The check after a finds the same settings, now matching, so it is a repeat and isn't recorded.
   assert.deepEqual(
     entries.map(({ type }) => type),
-    ['watch-started', 'baseline-saved', 'watch-stopped'],
+    ['watch-started', 'settings-checked', 'settings-checked', 'baseline-saved', 'watch-stopped'],
   );
-  assert.deepEqual(entries[1]?.data, { via: 'watch', permissions: JSON.parse(STRICTER).permissions });
+  assert.deepEqual(entries[3]?.data, { via: 'watch', permissions: JSON.parse(STRICTER).permissions });
 });
 
 test('a in watch that fails records nothing', async (t) => {
@@ -894,7 +982,7 @@ test('a in watch that fails records nothing', async (t) => {
   const entries = await quitWatch(watch, home, project);
   assert.deepEqual(
     entries.map(({ type }) => type),
-    ['watch-started', 'watch-stopped'],
+    ['watch-started', 'settings-checked', 'settings-checked', 'watch-stopped'],
   );
 });
 
@@ -903,6 +991,8 @@ test('l then y in watch records the baseline it loaded', async (t) => {
   const watch = startWatch(t, project, home);
   await watch.waitFor(/Settings match the baseline/);
   await writeFile(settingsFile, NO_RULES);
+  // Waiting for the alert puts watch's check in the log before accept's entry.
+  await watch.waitFor(/Policy Drift Detected/);
   assert.equal(runCli(['accept'], { cwd: project, home }).status, 0);
   await watch.waitFor(/Press \[l\] to review and load/);
 
@@ -913,8 +1003,11 @@ test('l then y in watch records the baseline it loaded', async (t) => {
   const entries = await quitWatch(watch, home, project);
   assert.deepEqual(entries, [
     { type: 'watch-started', data: { permissions: BASELINE_PERMISSIONS } },
+    STARTUP_CHECK,
+    { type: 'settings-checked', data: { result: 'drift', permissions: {} } },
     { type: 'baseline-saved', data: { via: 'accept', permissions: {} } },
     { type: 'baseline-loaded', data: { permissions: {} } },
+    { type: 'settings-checked', data: { result: 'ok', permissions: {} } },
     { type: 'watch-stopped', data: { by: 'q' } },
   ]);
 });
@@ -933,7 +1026,7 @@ test('l then any other key in watch records nothing', async (t) => {
   const entries = await quitWatch(watch, home, project);
   assert.deepEqual(
     entries.map(({ type }) => type),
-    ['watch-started', 'watch-stopped'],
+    ['watch-started', 'settings-checked', 'watch-stopped'],
   );
 });
 
