@@ -899,6 +899,26 @@ async function unblockHistory(home: string): Promise<void> {
   await rm(path.join(home, '.policywatch', 'history'));
 }
 
+const CHECK_NOT_RECORDED = "policywatch: The settings were checked, but it couldn't be recorded in the history log: ";
+
+test('watch says when a settings check could not be recorded, tries that check only once, and exits 1', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+  await blockHistory(home);
+
+  await writeFile(settingsFile, NO_RULES);
+  await watch.waitFor(/policywatch: The settings were checked, but it couldn't be recorded in the history log: Could not write .*\.jsonl/);
+  await watch.waitFor(/Policy Drift Detected/);
+  // Other settings change but the rules don't, so this check repeats the one that failed: it isn't tried again.
+  await writeFile(settingsFile, JSON.stringify({ permissions: {}, model: 'example' }));
+  await delay(300);
+
+  await unblockHistory(home);
+  await quitWatch(watch, home, project, 1);
+  assert.equal(watch.output().split(CHECK_NOT_RECORDED).length - 1, 1);
+});
+
 /** Presses q and checks watch exits with `code`, then returns the entries it added to the log. */
 async function quitWatch(watch: ReturnType<typeof startWatch>, home: string, project: string, code = 0) {
   watch.press('q');
@@ -1085,3 +1105,24 @@ test('l then y in watch still loads when the history log cannot be written, says
   watch.press('q');
   assert.equal(await watch.waitForExit(), 1);
 });
+
+/** Keys whose action changes nothing while the settings match, and what each says when it can't be recorded. */
+const UNCHANGING_ACTIONS: [string, RegExp][] = [
+  ['r', /policywatch: The permissions were restored, but it couldn't be recorded in the history log: /],
+  ['a', /policywatch: The baseline was saved, but it couldn't be recorded in the history log: /],
+];
+
+for (const [key, notRecorded] of UNCHANGING_ACTIONS) {
+  test(`${key} in watch exits 1 when only its own entry could not be recorded`, async (t) => {
+    const { home, project } = await initProject(t);
+    const watch = startWatch(t, project, home);
+    await watch.waitFor(/Settings match the baseline/);
+    await blockHistory(home);
+
+    // The settings already match, so the check after the action repeats the last one: nothing else fails.
+    watch.press(key);
+    await watch.waitFor(notRecorded);
+    await unblockHistory(home);
+    await quitWatch(watch, home, project, 1);
+  });
+}

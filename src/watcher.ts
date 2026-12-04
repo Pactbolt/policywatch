@@ -178,15 +178,19 @@ export async function watchProject(projectDir: string, stateDir: string): Promis
   /** The data of the last settings check watch tried to record, in canonical form. */
   let lastCheck: string | undefined;
 
-  /** Records a settings check, unless it found the same as the last one: key order doesn't count. */
-  async function recordCheck(result: CheckResult): Promise<void> {
+  /**
+   * Records a settings check, unless it found the same as the last one: key
+   * order doesn't count. A check that couldn't be recorded isn't tried again
+   * until something changes. Returns false if it couldn't be recorded.
+   */
+  async function recordCheck(result: CheckResult): Promise<boolean> {
     const event = settingsChecked(result);
     const data = canonicalJson(event.data);
     if (data === lastCheck) {
-      return;
+      return true;
     }
     lastCheck = data;
-    await record(event, 'The settings were checked');
+    return record(event, 'The settings were checked');
   }
 
   /**
@@ -202,7 +206,7 @@ export async function watchProject(projectDir: string, stateDir: string): Promis
     }
     const result = await checkSettings(baseline, settingsFile);
     // Recorded even when the screen stays the same, as for a removed allow rule.
-    await recordCheck(result);
+    const recorded = await recordCheck(result);
     const alerts = [
       ...(baselineChanged ? [formatTamperAlert(baselineFile)] : []),
       ...(result.kind === 'ok' ? [] : [formatAlert(result)]),
@@ -217,7 +221,7 @@ export async function watchProject(projectDir: string, stateDir: string): Promis
     shown = text;
     // This replaces any load prompt on screen, so a y would no longer apply.
     pending = undefined;
-    if (alerts.length > 0 && !keepScreen) {
+    if (alerts.length > 0 && !keepScreen && recorded) {
       console.clear();
     }
     console.log(text);
