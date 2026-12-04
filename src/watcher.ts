@@ -15,6 +15,7 @@ import {
   settingsPath,
   SettingsFileError,
   type Baseline,
+  type RevertResult,
 } from './baseline.js';
 import {
   escapeForTerminal,
@@ -80,6 +81,27 @@ export async function recordEvent(
     console.error(formatError(new PolicywatchError(message, { cause: error })));
     return false;
   }
+}
+
+/** The event for a baseline saved by `init`, `accept`, or a in watch. */
+export function baselineSaved(via: 'init' | 'accept' | 'watch', permissions: Permissions): HistoryEvent {
+  return { type: 'baseline-saved', data: { via, permissions } };
+}
+
+/**
+ * The event for settings restored from `baseline`, by `revert` or r in watch.
+ * Only the permissions block is kept: the rest of the file, or a parse error
+ * quoting it, could hold secrets such as API keys in `env`.
+ */
+export function settingsRestored(
+  via: 'revert' | 'watch',
+  baseline: Baseline,
+  { replaced, corruption }: RevertResult,
+): HistoryEvent {
+  return {
+    type: 'settings-restored',
+    data: { via, permissions: baseline.permissions, replaced: replaced ?? null, corrupted: corruption !== undefined },
+  };
 }
 
 /**
@@ -171,11 +193,12 @@ export async function watchProject(projectDir: string, stateDir: string): Promis
 
   /** r restores the settings from the baseline in memory, which a tampered baseline file can't affect. */
   async function revert(): Promise<void> {
-    const { corruption } = await restoreSettings(baseline);
-    if (corruption !== undefined) {
-      console.error(formatCorruptionWarning(settingsFile, corruption));
+    const result = await restoreSettings(baseline);
+    if (result.corruption !== undefined) {
+      console.error(formatCorruptionWarning(settingsFile, result.corruption));
     }
     console.log(chalk.green('✔ Restored the baseline permissions.'));
+    await record(settingsRestored('watch', baseline, result), 'The permissions were restored');
   }
 
   /** a approves the current settings: it lists the changes, saves them, and makes them the baseline in memory too. */
@@ -186,6 +209,7 @@ export async function watchProject(projectDir: string, stateDir: string): Promis
     baselineChanged = false;
     console.log(chalk.green('✔ Baseline updated.'));
     warnIfNothingToProtect(permissions);
+    await record(baselineSaved('watch', permissions), 'The baseline was saved');
   }
 
   /** l shows what loading the changed baseline file would change, if it passes its checks. */
@@ -206,6 +230,10 @@ export async function watchProject(projectDir: string, stateDir: string): Promis
     // If the file changed again after l, it no longer holds what was loaded, so it stays flagged.
     baselineChanged = !(await holdsBaseline(stateDir, baseline));
     console.log(chalk.green('✔ Loaded the new baseline.'));
+    await record(
+      { type: 'baseline-loaded', data: { permissions: candidate.permissions } },
+      'The baseline was loaded',
+    );
   }
 
   /** What a key does now, if anything. After l, y loads and any other key keeps. */

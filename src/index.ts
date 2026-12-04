@@ -13,10 +13,12 @@ import {
 import type { HistoryEvent } from './history.js';
 import type { Permissions } from './types.js';
 import {
+  baselineSaved,
   formatCorruptionWarning,
   formatError,
   printApprovedChanges,
   recordEvent,
+  settingsRestored,
   warnIfNothingToProtect,
   watchProject,
 } from './watcher.js';
@@ -54,10 +56,6 @@ async function record(project: string, event: HistoryEvent, done: string): Promi
   }
 }
 
-function baselineSaved(via: 'init' | 'accept', permissions: Permissions): HistoryEvent {
-  return { type: 'baseline-saved', data: { via, permissions } };
-}
-
 const program = new Command()
   .name('policywatch')
   .description('Detects and reverts unauthorised changes to Claude Code permission rules.')
@@ -87,23 +85,12 @@ program
   .description("Restore this project's permissions from its baseline, keeping its other settings")
   .action(async () => {
     const baseline = await readBaseline(process.cwd(), defaultStateDir());
-    const { settingsFile, corruption, replaced } = await restoreSettings(baseline);
-    if (corruption !== undefined) {
-      console.error(formatCorruptionWarning(settingsFile, corruption));
+    const result = await restoreSettings(baseline);
+    if (result.corruption !== undefined) {
+      console.error(formatCorruptionWarning(result.settingsFile, result.corruption));
     }
-    console.log(chalk.green(`✔ Restored the baseline permissions in ${settingsFile}.`));
-    // Only the permissions block is kept: the rest of the file, or a parse error
-    // quoting it, could hold secrets such as API keys in `env`.
-    const event: HistoryEvent = {
-      type: 'settings-restored',
-      data: {
-        via: 'revert',
-        permissions: baseline.permissions,
-        replaced: replaced ?? null,
-        corrupted: corruption !== undefined,
-      },
-    };
-    await record(baseline.projectDir, event, 'The permissions were restored');
+    console.log(chalk.green(`✔ Restored the baseline permissions in ${result.settingsFile}.`));
+    await record(baseline.projectDir, settingsRestored('revert', baseline, result), 'The permissions were restored');
   });
 
 program

@@ -806,3 +806,189 @@ test('watch exits 1 when only its stop could not be recorded', async (t) => {
   await watch.waitFor(/policywatch: Watching stopped, but it couldn't be recorded in the history log: /);
   assert.equal(await watch.waitForExit(), 1);
 });
+
+/** Lets the history log be written again after `blockHistory`. */
+async function unblockHistory(home: string): Promise<void> {
+  await rm(path.join(home, '.policywatch', 'history'));
+}
+
+/** Presses q and checks watch exits with `code`, then returns the entries it added to the log. */
+async function quitWatch(watch: ReturnType<typeof startWatch>, home: string, project: string, code = 0) {
+  watch.press('q');
+  assert.equal(await watch.waitForExit(), code);
+  return watchEntriesOf(home, project);
+}
+
+/** Rewrites the baseline file as a forger who knows the format would: rules dropped, hash recomputed. */
+async function forgeBaseline(baselineFile: string): Promise<void> {
+  const forged = { ...JSON.parse(await readFile(baselineFile, 'utf8')), permissions: {} };
+  await writeFile(baselineFile, JSON.stringify({ ...forged, hash: hashPermissions({}) }));
+}
+
+test('r in watch records the rules it restored and the block it replaced, and nothing else from the file', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+  await writeFile(settingsFile, JSON.stringify({ permissions: { allow: ['Bash(*)'] }, env: { EXAMPLE: MARKER } }));
+  await watch.waitFor(/Policy Drift Detected/);
+
+  watch.press('r');
+  await watch.waitFor(/Restored the baseline permissions/);
+  const entries = await quitWatch(watch, home, project);
+  assert.deepEqual(
+    entries.map(({ type }) => type),
+    ['watch-started', 'settings-restored', 'watch-stopped'],
+  );
+  assert.deepEqual(entries[1]?.data, {
+    via: 'watch',
+    permissions: BASELINE_PERMISSIONS,
+    replaced: { allow: ['Bash(*)'] },
+    corrupted: false,
+  });
+  assert.ok(!(await readFile(await historyFileOf(home, project), 'utf8')).includes(MARKER));
+});
+
+test('r in watch on a corrupted settings file records that it was corrupted, but none of its text', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+  await writeFile(settingsFile, MARKER);
+  await watch.waitFor(/can't be read/);
+
+  watch.press('r');
+  await watch.waitFor(/Restored the baseline permissions/);
+  const entries = await quitWatch(watch, home, project);
+  assert.deepEqual(entries[1], {
+    type: 'settings-restored',
+    data: { via: 'watch', permissions: BASELINE_PERMISSIONS, replaced: null, corrupted: true },
+  });
+  assert.ok(!(await readFile(await historyFileOf(home, project), 'utf8')).includes(MARKER));
+});
+
+test('a in watch records the baseline it saved', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+  await writeFile(settingsFile, STRICTER);
+  await watch.waitFor(/aren't in the baseline/);
+
+  watch.press('a');
+  await watch.waitFor(/Baseline updated\./);
+  const entries = await quitWatch(watch, home, project);
+  assert.deepEqual(
+    entries.map(({ type }) => type),
+    ['watch-started', 'baseline-saved', 'watch-stopped'],
+  );
+  assert.deepEqual(entries[1]?.data, { via: 'watch', permissions: JSON.parse(STRICTER).permissions });
+});
+
+test('a in watch that fails records nothing', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+  await writeFile(settingsFile, '{"permissions":');
+  await watch.waitFor(/can't be read/);
+
+  watch.press('a');
+  await watch.waitFor(/policywatch: .*is not valid JSON/);
+  const entries = await quitWatch(watch, home, project);
+  assert.deepEqual(
+    entries.map(({ type }) => type),
+    ['watch-started', 'watch-stopped'],
+  );
+});
+
+test('l then y in watch records the baseline it loaded', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+  await writeFile(settingsFile, NO_RULES);
+  assert.equal(runCli(['accept'], { cwd: project, home }).status, 0);
+  await watch.waitFor(/Press \[l\] to review and load/);
+
+  watch.press('l');
+  await watch.waitFor(/would make these changes/);
+  watch.press('y');
+  await watch.waitFor(/Loaded the new baseline\./);
+  const entries = await quitWatch(watch, home, project);
+  assert.deepEqual(entries, [
+    { type: 'watch-started', data: { permissions: BASELINE_PERMISSIONS } },
+    { type: 'baseline-saved', data: { via: 'accept', permissions: {} } },
+    { type: 'baseline-loaded', data: { permissions: {} } },
+    { type: 'watch-stopped', data: { by: 'q' } },
+  ]);
+});
+
+test('l then any other key in watch records nothing', async (t) => {
+  const { home, project, baselineFile } = await initProject(t);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+  await forgeBaseline(baselineFile);
+  await watch.waitFor(/Press \[l\] to review and load/);
+
+  watch.press('l');
+  await watch.waitFor(/would make these changes/);
+  watch.press('n');
+  await watch.waitFor(/Kept the current baseline\./);
+  const entries = await quitWatch(watch, home, project);
+  assert.deepEqual(
+    entries.map(({ type }) => type),
+    ['watch-started', 'watch-stopped'],
+  );
+});
+
+test('r in watch still restores when the history log cannot be written, says so, and watch exits 1', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+  await blockHistory(home);
+  await writeFile(settingsFile, NO_RULES);
+  await watch.waitFor(/Policy Drift Detected/);
+
+  watch.press('r');
+  await watch.waitFor(/policywatch: The permissions were restored, but it couldn't be recorded in the history log: /);
+  assert.deepEqual(JSON.parse(await readFile(settingsFile, 'utf8')), JSON.parse(SETTINGS));
+
+  // With the log writable again, the stop is recorded, but the earlier gap still makes watch exit 1.
+  await unblockHistory(home);
+  watch.press('q');
+  assert.equal(await watch.waitForExit(), 1);
+});
+
+test('a in watch still saves when the history log cannot be written, says so, and watch exits 1', async (t) => {
+  const { home, project, settingsFile, baselineFile } = await initProject(t);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+  await blockHistory(home);
+  await writeFile(settingsFile, NO_RULES);
+  await watch.waitFor(/Policy Drift Detected/);
+
+  watch.press('a');
+  await watch.waitFor(/policywatch: The baseline was saved, but it couldn't be recorded in the history log: /);
+  const saved = JSON.parse(await readFile(baselineFile, 'utf8')) as { permissions: unknown };
+  assert.deepEqual(saved.permissions, {});
+
+  await unblockHistory(home);
+  watch.press('q');
+  assert.equal(await watch.waitForExit(), 1);
+});
+
+test('l then y in watch still loads when the history log cannot be written, says so, and watch exits 1', async (t) => {
+  const { home, project, baselineFile } = await initProject(t);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+  await blockHistory(home);
+  await forgeBaseline(baselineFile);
+  await watch.waitFor(/Press \[l\] to review and load/);
+
+  watch.press('l');
+  await watch.waitFor(/would make these changes/);
+  watch.press('y');
+  await watch.waitFor(/policywatch: The baseline was loaded, but it couldn't be recorded in the history log: /);
+  // The loaded baseline has no rules, so the deny rule still in the settings is flagged as unprotected.
+  await watch.waitFor(/aren't in the baseline/);
+
+  await unblockHistory(home);
+  watch.press('q');
+  assert.equal(await watch.waitForExit(), 1);
+});
