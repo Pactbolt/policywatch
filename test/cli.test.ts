@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { hashPermissions } from '../src/baseline.js';
+import { checkHistory, historyPath } from '../src/history.js';
 
 // Tests run from dist/test/, next to the compiled CLI in dist/src/.
 const CLI_PATH = fileURLToPath(new URL('../src/index.js', import.meta.url));
@@ -425,4 +426,156 @@ test('watch without a baseline exits 1 and says to run init', async (t) => {
   const result = runCli(['watch'], { cwd: await tempDir(t), home: await tempDir(t) });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Run 'policywatch init' first\./);
+});
+
+// The history log
+
+/** Settings with a rule of every kind, so a snapshot that drops one shows. */
+const EVERY_KIND = { permissions: { allow: ['Bash(npm test)'], deny: ['Read(./.env)'], ask: ['WebFetch'] } };
+
+/** The project's history log under a temporary HOME. Logs are named by the resolved project path. */
+async function historyFileOf(home: string, project: string): Promise<string> {
+  return historyPath(path.join(home, '.policywatch'), await realpath(project));
+}
+
+/** The project's history log, read and checked. */
+async function historyOf(home: string, project: string) {
+  return checkHistory(path.join(home, '.policywatch'), await realpath(project));
+}
+
+/** A project with a settings file and no baseline yet, under a temporary HOME. */
+async function newProject(t: TestContext, settings: string) {
+  const home = await tempDir(t);
+  const project = await tempDir(t);
+  const settingsFile = path.join(project, '.claude', 'settings.local.json');
+  await mkdir(path.dirname(settingsFile));
+  await writeFile(settingsFile, settings);
+  return { home, project, settingsFile };
+}
+
+/** Puts a file where the history folder goes, so no log can be written. */
+async function blockHistory(home: string): Promise<void> {
+  const historyDir = path.join(home, '.policywatch', 'history');
+  await rm(historyDir, { recursive: true, force: true });
+  await mkdir(path.dirname(historyDir), { recursive: true });
+  await writeFile(historyDir, '');
+}
+
+const NOT_RECORDED =
+  /^policywatch: The baseline was saved, but it couldn't be recorded in the history log: Could not write .*\.jsonl/;
+
+test('init starts the history log with the baseline it saved, every rule included', async (t) => {
+  const { home, project } = await newProject(t, JSON.stringify(EVERY_KIND));
+
+  const init = runCli(['init'], { cwd: project, home });
+  assert.equal(init.status, 0, init.stderr);
+  const { entries, problems } = await historyOf(home, project);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(
+    entries.map(({ type, data }) => ({ type, data })),
+    [
+      { type: 'history-started', data: { projectDir: await realpath(project) } },
+      { type: 'baseline-saved', data: { via: 'init', permissions: EVERY_KIND.permissions } },
+    ],
+  );
+});
+
+test('accept records the new baseline after the entries already in the log', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  await writeFile(settingsFile, STRICTER);
+
+  const accept = runCli(['accept'], { cwd: project, home });
+  assert.equal(accept.status, 0, accept.stderr);
+  const { entries, problems } = await historyOf(home, project);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(
+    entries.map(({ type }) => type),
+    ['history-started', 'baseline-saved', 'baseline-saved'],
+  );
+  assert.deepEqual(entries[2]?.data, { via: 'accept', permissions: JSON.parse(STRICTER).permissions });
+});
+
+test('accept with no baseline yet starts the history log', async (t) => {
+  const { home, project } = await newProject(t, SETTINGS);
+
+  const accept = runCli(['accept'], { cwd: project, home });
+  assert.equal(accept.status, 0, accept.stderr);
+  const { entries, problems } = await historyOf(home, project);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(
+    entries.map(({ type, data }) => ({ type, via: data.via })),
+    [
+      { type: 'history-started', via: undefined },
+      { type: 'baseline-saved', via: 'accept' },
+    ],
+  );
+});
+
+test('accept after the settings file is deleted records an empty set of rules', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  await rm(settingsFile);
+
+  const accept = runCli(['accept'], { cwd: project, home });
+  assert.equal(accept.status, 0, accept.stderr);
+  const { entries } = await historyOf(home, project);
+  assert.deepEqual(entries.at(-1)?.data, { via: 'accept', permissions: {} });
+});
+
+test('a command that fails records nothing', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  const file = await historyFileOf(home, project);
+  const before = await readFile(file, 'utf8');
+
+  assert.equal(runCli(['init'], { cwd: project, home }).status, 1, 'init with a baseline already saved');
+  await writeFile(settingsFile, '{"permissions":');
+  assert.equal(runCli(['accept'], { cwd: project, home }).status, 1, 'accept with an unreadable settings file');
+  assert.equal(await readFile(file, 'utf8'), before);
+});
+
+test('init that fails before saving creates no history log', async (t) => {
+  const home = await tempDir(t);
+  assert.equal(runCli(['init'], { cwd: await tempDir(t), home }).status, 1);
+  assert.deepEqual(await readdir(home), []);
+});
+
+test('a damaged history log does not stop accept: the log restarts after the damaged line', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  await appendFile(await historyFileOf(home, project), '{"cut off');
+  await writeFile(settingsFile, STRICTER);
+
+  const accept = runCli(['accept'], { cwd: project, home });
+  assert.equal(accept.status, 0, accept.stderr);
+  assert.equal(accept.stderr, '');
+  const { entries, problems } = await historyOf(home, project);
+  assert.deepEqual(problems, [{ line: 3, message: 'line 3 is not valid JSON' }]);
+  assert.deepEqual(
+    entries.map(({ type }) => type),
+    ['history-started', 'baseline-saved', 'history-restarted', 'baseline-saved'],
+  );
+});
+
+test('init still saves the baseline when the history log cannot be written, then says so and exits 1', async (t) => {
+  const { home, project } = await newProject(t, SETTINGS);
+  await blockHistory(home);
+
+  const init = runCli(['init'], { cwd: project, home });
+  assert.equal(init.status, 1);
+  assert.match(init.stdout, /Baseline saved for /);
+  assert.match(init.stderr, NOT_RECORDED);
+  assert.doesNotMatch(init.stderr, /\n\s+at /);
+  assert.equal((await readdir(path.join(home, '.policywatch', 'baselines'))).length, 1);
+});
+
+test('accept still saves the baseline when the history log cannot be written, then says so and exits 1', async (t) => {
+  const { home, project, settingsFile, baselineFile } = await initProject(t);
+  await blockHistory(home);
+  await writeFile(settingsFile, STRICTER);
+
+  const accept = runCli(['accept'], { cwd: project, home });
+  assert.equal(accept.status, 1);
+  assert.match(accept.stdout, /Baseline updated for /);
+  assert.match(accept.stderr, NOT_RECORDED);
+  assert.doesNotMatch(accept.stderr, /\n\s+at /);
+  const saved = JSON.parse(await readFile(baselineFile, 'utf8')) as { permissions: unknown };
+  assert.deepEqual(saved.permissions, JSON.parse(STRICTER).permissions);
 });
