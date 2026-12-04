@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { HistoryEntry } from '../src/history.js';
-import { formatHistory } from '../src/historyReport.js';
+import { formatHistory, formatHistoryProblems, historyProblems } from '../src/historyReport.js';
 
 const PROJECT = '/projects/example';
 const HASH = 'a'.repeat(64);
@@ -191,5 +191,51 @@ test('a project path a terminal could act on is escaped', () => {
   assert.equal(
     formatHistory(project, [entry(0, 'watch-stopped', { by: 'q' })], 'UTC').split('\n')[0],
     `History for ${escaped}`,
+  );
+});
+
+/** A log of sound entries, as checkHistory returns it. */
+const SOUND = [
+  entry(0, 'history-started', { projectDir: PROJECT }),
+  entry(1, 'baseline-saved', { via: 'init', permissions: RULES }),
+  entry(2, 'watch-started', { permissions: RULES }),
+];
+
+test('a sound history log has no problems', () => {
+  assert.deepEqual(historyProblems({ entries: SOUND, problems: [] }), []);
+});
+
+test('the problems are every break in the log, in order, then every entry whose details do not fit its type', () => {
+  const entries = [
+    entry(0, 'history-started', { projectDir: PROJECT }),
+    entry(1, 'settings-checked', { result: 'maybe', permissions: null }),
+    entry(2, 'watch-started', { permissions: RULES }),
+    entry(3, 'watch-stopped', { by: 'SIGKILL' }),
+  ];
+  const problems = [
+    { line: 3, message: "line 3 doesn't match its hash" },
+    { line: 5, message: 'line 5 continues from an entry that is missing' },
+  ];
+  assert.deepEqual(historyProblems({ entries, problems }), [
+    "line 3 doesn't match its hash",
+    'line 5 continues from an entry that is missing',
+    `the "settings-checked" entry numbered 1 has details that don't fit its type`,
+    `the "watch-stopped" entry numbered 3 has details that don't fit its type`,
+  ]);
+});
+
+test('a problem a terminal could act on is escaped', () => {
+  const problems = [{ line: 1, message: 'line 1 belongs to "/projects/\u{1b}[2K\u{202e}"' }];
+  assert.deepEqual(historyProblems({ entries: SOUND, problems }), ['line 1 belongs to "/projects/\\u001b[2K\\u202e"']);
+});
+
+test('the problems are shown under a warning, one to a line', () => {
+  assert.equal(
+    formatHistoryProblems(["line 3 doesn't match its hash", 'line 5 continues from an entry that is missing']),
+    [
+      '⚠ The history log has problems, so this history may be incomplete or altered:',
+      "- line 3 doesn't match its hash",
+      '- line 5 continues from an entry that is missing',
+    ].join('\n'),
   );
 });

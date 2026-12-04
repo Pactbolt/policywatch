@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { escapeForTerminal } from './diff.js';
-import type { HistoryEntry } from './history.js';
+import type { HistoryCheck, HistoryEntry } from './history.js';
 import { PermissionsSchema } from './types.js';
 
 /**
@@ -63,6 +63,26 @@ export function formatHistory(project: string, entries: readonly HistoryEntry[],
   return [`History for ${where}`, '', ...lines].join('\n');
 }
 
+/**
+ * What is wrong with a project's history log, one message each, made safe
+ * for a terminal: every break `checkHistory` found, in order, then every entry
+ * whose details don't fit its type. Empty for a sound log.
+ */
+export function historyProblems({ entries, problems }: HistoryCheck): string[] {
+  const malformed = entries
+    .filter((entry) => parseEvent(entry) === undefined)
+    .map((entry) => `the "${entry.type}" entry numbered ${entry.seq} has details that don't fit its type`);
+  return [...problems.map(({ message }) => message), ...malformed].map(escapeForTerminal);
+}
+
+/** The problems from `historyProblems`, under a warning, ready to print after the history. */
+export function formatHistoryProblems(problems: readonly string[]): string {
+  return [
+    '⚠ The history log has problems, so this history may be incomplete or altered:',
+    ...problems.map((problem) => `- ${problem}`),
+  ].join('\n');
+}
+
 /** `at` on `clock`, such as `2026-12-05 05:00:00 +05:30`. */
 function formatTime(clock: Intl.DateTimeFormat, at: string): string {
   const parts = clock.formatToParts(new Date(at));
@@ -72,9 +92,15 @@ function formatTime(clock: Intl.DateTimeFormat, at: string): string {
   return `${part('year')}-${part('month')}-${part('day')} ${part('hour')}:${part('minute')}:${part('second')} ${offset}`;
 }
 
-function describeEntry(entry: HistoryEntry): string {
+/** The entry with its details checked against its type, or undefined if they don't fit. */
+function parseEvent(entry: HistoryEntry): Event | undefined {
   const event = EventSchema.safeParse({ type: entry.type, data: entry.data });
-  return event.success ? describe(event.data) : `A "${entry.type}" entry whose details don't fit its type`;
+  return event.success ? event.data : undefined;
+}
+
+function describeEntry(entry: HistoryEntry): string {
+  const event = parseEvent(entry);
+  return event === undefined ? `A "${entry.type}" entry whose details don't fit its type` : describe(event);
 }
 
 function describe(event: Event): string {
