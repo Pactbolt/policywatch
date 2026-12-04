@@ -9,7 +9,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { hashPermissions } from '../src/baseline.js';
-import { checkHistory, historyPath } from '../src/history.js';
+import { checkHistory, hashEntry, historyPath, type HistoryEntry } from '../src/history.js';
 
 // Tests run from dist/test/, next to the compiled CLI in dist/src/.
 const CLI_PATH = fileURLToPath(new URL('../src/index.js', import.meta.url));
@@ -30,11 +30,11 @@ function cliEnv(home?: string): NodeJS.ProcessEnv {
   return env;
 }
 
-/** Runs the built CLI to completion. */
-function runCli(args: string[], options: { cwd?: string; home?: string } = {}): CliResult {
+/** Runs the built CLI to completion. `env` adds to or overrides its environment. */
+function runCli(args: string[], options: { cwd?: string; home?: string; env?: NodeJS.ProcessEnv } = {}): CliResult {
   const result = spawnSync(process.execPath, [CLI_PATH, ...args], {
     cwd: options.cwd,
-    env: cliEnv(options.home),
+    env: { ...cliEnv(options.home), ...options.env },
     encoding: 'utf8',
     timeout: 10_000,
   });
@@ -1240,3 +1240,125 @@ for (const [key, notRecorded] of UNCHANGING_ACTIONS) {
     await quitWatch(watch, home, project, 1);
   });
 }
+
+/** The time at the start of a history line, which depends on when and where the test runs. */
+const HISTORY_TIME = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{2}:\d{2} {2}/gm;
+
+test('--help lists history', () => {
+  assert.match(runCli(['--help']).stdout, /^ {2}history +Show this project's permission history/m);
+});
+
+test('history lists what happened to the project, oldest first, with what changed in its rules', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  await writeFile(settingsFile, JSON.stringify({ permissions: { allow: ['Bash(npm test)'] } }));
+  assert.equal(runCli(['accept'], { cwd: project, home }).status, 0);
+  await writeFile(settingsFile, NO_RULES);
+  assert.equal(runCli(['revert'], { cwd: project, home }).status, 0);
+
+  const history = runCli(['history'], { cwd: project, home });
+  assert.equal(history.status, 0, history.stderr);
+  assert.equal(history.stderr, '');
+  assert.equal(
+    history.stdout.replace(HISTORY_TIME, ''),
+    [
+      `History for ${await realpath(project)}`,
+      '',
+      'History started',
+      'Baseline saved by init',
+      `    - Added to 'deny': "Read(./.env)"`,
+      'Baseline saved by accept',
+      `    - Removed from 'deny': "Read(./.env)"`,
+      `    - Added to 'allow': "Bash(npm test)"`,
+      // revert wrote the accepted rules back, so nothing changed since accept's entry.
+      'Settings restored by revert',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('history shows times in the system time zone, with its offset', async (t) => {
+  const { home, project } = await initProject(t);
+  const history = runCli(['history'], { cwd: project, home, env: { TZ: 'Asia/Kolkata' } });
+  const times = history.stdout.match(HISTORY_TIME) ?? [];
+  assert.equal(times.length, 2);
+  for (const time of times) {
+    assert.match(time, /\+05:30 {2}$/);
+  }
+});
+
+test('history in a folder with no history says so, and creates nothing', async (t) => {
+  const home = await tempDir(t);
+  const folder = await tempDir(t);
+  const history = runCli(['history'], { cwd: folder, home });
+  assert.equal(history.status, 0, history.stderr);
+  assert.equal(history.stdout, `No history recorded for ${await realpath(folder)} yet.\n`);
+  assert.deepEqual(await readdir(home), []);
+});
+
+test('history leaves the log exactly as it was', async (t) => {
+  const { home, project } = await initProject(t);
+  const file = await historyFileOf(home, project);
+  const before = await readFile(file, 'utf8');
+  assert.equal(runCli(['history'], { cwd: project, home }).status, 0);
+  assert.equal(await readFile(file, 'utf8'), before);
+  assert.deepEqual(await readdir(path.dirname(file)), [path.basename(file)]);
+});
+
+test('history shows what it can of a damaged log, then lists the problems in red on stderr and exits 1', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  await writeFile(settingsFile, NO_RULES);
+  assert.equal(runCli(['accept'], { cwd: project, home }).status, 0);
+  // Line 2, init's entry, edited without a new hash.
+  const file = await historyFileOf(home, project);
+  await writeFile(file, (await readFile(file, 'utf8')).replace('"via":"init"', '"via":"accept"'));
+
+  const history = runCli(['history'], { cwd: project, home });
+  assert.equal(history.status, 1);
+  assert.deepEqual(history.stdout.replace(HISTORY_TIME, '').split('\n').slice(2), [
+    'History started',
+    'Baseline saved by accept',
+    '',
+  ]);
+  assert.equal(
+    history.stderr,
+    [
+      '⚠ The history log has problems, so this history may be incomplete or altered:',
+      "- line 2 doesn't match its hash",
+      '- line 3 follows the damaged line 2 without a restart, so line 2 was changed after line 3 was written',
+      '',
+    ].join('\n'),
+  );
+  const colored = runCli(['history'], { cwd: project, home, env: { FORCE_COLOR: '1' } });
+  assert.ok(colored.stderr.startsWith('\u{1b}[31m⚠ The history log has problems'), colored.stderr);
+});
+
+test('history shows an entry whose details do not fit its type, and lists it as a problem', async (t) => {
+  const { home, project } = await initProject(t);
+  const [, last] = (await historyOf(home, project)).entries;
+  assert.ok(last !== undefined);
+  // A forged entry with a valid hash, so only its details are wrong.
+  const unsealed: Omit<HistoryEntry, 'hash'> = {
+    v: 1,
+    seq: last.seq + 1,
+    at: new Date().toISOString(),
+    type: 'watch-stopped',
+    data: { by: 'SIGKILL' },
+    prev: last.hash,
+  };
+  await appendFile(await historyFileOf(home, project), `${JSON.stringify({ ...unsealed, hash: hashEntry(unsealed) })}\n`);
+
+  const history = runCli(['history'], { cwd: project, home });
+  assert.equal(history.status, 1);
+  assert.match(history.stdout.replace(HISTORY_TIME, ''), /^A "watch-stopped" entry whose details don't fit its type$/m);
+  assert.match(history.stderr, /^- the "watch-stopped" entry numbered 2 has details that don't fit its type$/m);
+});
+
+test('history exits 1 with a message when the log cannot be read', async (t) => {
+  const { home, project } = await initProject(t);
+  const file = await historyFileOf(home, project);
+  await rm(file);
+  await mkdir(file);
+  const history = runCli(['history'], { cwd: project, home });
+  assert.equal(history.status, 1);
+  assert.match(history.stderr, /^policywatch: Could not read .*\.jsonl: /);
+});

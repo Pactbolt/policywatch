@@ -107,6 +107,32 @@ It lists the changes it is approving, in the same format as the alert, including
 flags the change. Press `l` there to review the new baseline and `y` to load it, or press `a` in
 the watcher in the first place.
 
+**4. Look back at what changed, and when.**
+
+```bash
+policywatch history
+```
+
+```
+History for /path/to/project
+
+2026-12-04 15:02:11 +01:00  History started
+2026-12-04 15:02:11 +01:00  Baseline saved by init
+    - Added to 'deny': "Read(./.env)"
+2026-12-04 15:03:40 +01:00  watch started
+2026-12-04 15:03:40 +01:00  Settings checked: they match the baseline
+2026-12-04 15:20:05 +01:00  Settings checked: they drift from the baseline
+    - Removed from 'deny': "Read(./.env)"
+2026-12-04 15:20:09 +01:00  Settings restored by r in watch
+    - Added to 'deny': "Read(./.env)"
+2026-12-04 15:40:00 +01:00  watch stopped by q
+```
+
+It lists every entry in the project's history log, oldest first, in your local time. Under each
+entry that records the settings file's permissions, it lists what changed in them since the last
+one, tightening included, so you can see when a rule appeared or went. If the log has been damaged
+or edited, it shows the entries it can still read, then lists the problems in red and exits 1.
+
 ### What counts as drift
 
 | Change | Alert? |
@@ -138,7 +164,7 @@ was you, run `policywatch accept`. A false alarm is cheaper than a missed one.
 - `init`, `accept` and `revert` also add an entry to the project's history log,
   `~/.policywatch/history/<SHA-256 of the project path>.jsonl`, readable only by you. Each entry is
   one line of JSON holding a full copy of the permissions at that moment. A `revert` entry also
-  holds the `permissions` block it replaced.
+  holds the `permissions` block it replaced. `policywatch history` shows the log, and only reads it.
 - `watch` adds entries as well: when it starts and stops, for `r`, `a` and `l` then `y`, and the
   permissions it finds each time it checks the settings file, unless nothing changed since the last
   check. That includes changes that raise no alert, such as a removed `allow` rule. When the

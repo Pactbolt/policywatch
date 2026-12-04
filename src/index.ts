@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import chalk from 'chalk';
 import { Command } from 'commander';
 import {
@@ -10,7 +11,8 @@ import {
   readBaseline,
   restoreSettings,
 } from './baseline.js';
-import type { HistoryEvent } from './history.js';
+import { checkHistory, type HistoryEvent } from './history.js';
+import { formatHistory, formatHistoryProblems, historyProblems } from './historyReport.js';
 import type { Permissions } from './types.js';
 import {
   baselineSaved,
@@ -108,6 +110,21 @@ program
     warnIfNothingToProtect(baseline.permissions);
     console.log("If 'policywatch watch' is running, press [l] there to load the new baseline.");
     await record(baseline.projectDir, baselineSaved('accept', baseline.permissions), 'The baseline was saved');
+  });
+
+program
+  .command('history')
+  .description("Show this project's permission history: what happened, when, and what changed")
+  .action(async () => {
+    const project = await realpath(process.cwd());
+    const check = await checkHistory(defaultStateDir(), project);
+    console.log(formatHistory(project, check.entries));
+    // A gap or an edit in the log must not pass unnoticed, so it fails the command.
+    const problems = historyProblems(check);
+    if (problems.length > 0) {
+      console.error(chalk.red(formatHistoryProblems(problems)));
+      process.exitCode = 1;
+    }
   });
 
 try {
