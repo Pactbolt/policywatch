@@ -17,9 +17,9 @@ function entry(
   return { v: 1, seq, at, type, data, prev: seq === 0 ? null : HASH, hash: HASH };
 }
 
-/** The line formatHistory shows for a log of just this entry, written at 10:00 UTC. */
+/** The line formatHistory shows for a log of just this entry, written at 10:00 UTC, under the heading. */
 function lineFor(type: HistoryEntry['type'], data: Record<string, unknown>): string | undefined {
-  return formatHistory(PROJECT, [entry(0, type, data)], 'UTC').split('\n').at(-1);
+  return formatHistory(PROJECT, [entry(0, type, data)], 'UTC').split('\n')[2];
 }
 
 test('a project with no history says so', () => {
@@ -44,6 +44,7 @@ test('the history lists each entry with its local time and what happened, under 
       '',
       '2026-12-04 09:00:00 +00:00  History started',
       '2026-12-04 09:00:00 +00:00  Baseline saved by init',
+      `    - Added to 'deny': "Read(./.env)"`,
       '2026-12-04 09:05:30 +00:00  watch started',
       '2026-12-04 17:45:09 +00:00  watch stopped by q',
     ].join('\n'),
@@ -192,6 +193,120 @@ test('a project path a terminal could act on is escaped', () => {
     formatHistory(project, [entry(0, 'watch-stopped', { by: 'q' })], 'UTC').split('\n')[0],
     `History for ${escaped}`,
   );
+});
+
+/** The history of these entries, numbered in order, without its heading or times. */
+function changesIn(...events: [HistoryEntry['type'], Record<string, unknown>][]): string[] {
+  const entries = events.map(([type, data], seq) => entry(seq, type, data));
+  return formatHistory(PROJECT, entries, 'UTC')
+    .split('\n')
+    .slice(2)
+    .map((line) => line.replace('2026-12-04 10:00:00 +00:00  ', ''));
+}
+
+const EVERY_KIND = { allow: ['Bash(npm test)'], deny: ['Read(./.env)'], ask: ['WebFetch'] };
+
+test('the first entry that records the settings lists every rule in them as added', () => {
+  assert.deepEqual(changesIn(['baseline-saved', { via: 'init', permissions: EVERY_KIND }]), [
+    'Baseline saved by init',
+    `    - Added to 'deny': "Read(./.env)"`,
+    `    - Added to 'ask': "WebFetch"`,
+    `    - Added to 'allow': "Bash(npm test)"`,
+  ]);
+});
+
+test('each later entry that records the settings lists what changed since the one before, loosening or not', () => {
+  const { allow, deny } = EVERY_KIND;
+  assert.deepEqual(
+    changesIn(
+      ['baseline-saved', { via: 'init', permissions: EVERY_KIND }],
+      ['settings-checked', { result: 'ok', permissions: { deny, ask: ['WebFetch'] } }],
+      ['settings-checked', { result: 'drift', permissions: { allow, deny: [] } }],
+      ['settings-restored', { via: 'revert', permissions: EVERY_KIND, replaced: {}, corrupted: false }],
+      ['baseline-saved', { via: 'accept', permissions: EVERY_KIND }],
+    ),
+    [
+      'Baseline saved by init',
+      `    - Added to 'deny': "Read(./.env)"`,
+      `    - Added to 'ask': "WebFetch"`,
+      `    - Added to 'allow': "Bash(npm test)"`,
+      'Settings checked: they match the baseline',
+      `    - Removed from 'allow': "Bash(npm test)"`,
+      'Settings checked: they drift from the baseline',
+      `    - Removed from 'deny': "Read(./.env)"`,
+      `    - Removed from 'ask': "WebFetch"`,
+      `    - Added to 'allow': "Bash(npm test)"`,
+      'Settings restored by revert',
+      `    - Added to 'deny': "Read(./.env)"`,
+      `    - Added to 'ask': "WebFetch"`,
+      // Nothing changed since the restore, so nothing is listed.
+      'Baseline saved by accept',
+    ],
+  );
+});
+
+test('entries that say nothing about the settings file show no changes, and are not what the next one is compared with', () => {
+  assert.deepEqual(
+    changesIn(
+      ['baseline-saved', { via: 'init', permissions: RULES }],
+      ['watch-started', { permissions: {} }],
+      ['baseline-tampered', { file: 'valid', permissions: {} }],
+      ['baseline-loaded', { permissions: {} }],
+      ['watch-stopped', { by: 'q' }],
+      ['settings-checked', { result: 'drift', permissions: RULES }],
+    ),
+    [
+      'Baseline saved by init',
+      `    - Added to 'deny': "Read(./.env)"`,
+      'watch started',
+      'Baseline file changed outside policywatch',
+      'Baseline loaded by l then y in watch',
+      'watch stopped by q',
+      'Settings checked: they drift from the baseline',
+    ],
+  );
+});
+
+test('a check that finds no permissions counts as no rules, but an unreadable file says nothing about them', () => {
+  assert.deepEqual(
+    changesIn(
+      ['baseline-saved', { via: 'init', permissions: RULES }],
+      ['settings-checked', { result: 'invalid-settings', permissions: null }],
+      ['settings-checked', { result: 'ok', permissions: RULES }],
+      ['settings-checked', { result: 'drift', permissions: null }],
+    ),
+    [
+      'Baseline saved by init',
+      `    - Added to 'deny': "Read(./.env)"`,
+      "Settings checked: the settings file can't be read",
+      'Settings checked: they match the baseline',
+      'Settings checked: no permissions found, which drifts from the baseline',
+      `    - Removed from 'deny': "Read(./.env)"`,
+    ],
+  );
+});
+
+test('an entry whose details do not fit its type is not what the next one is compared with', () => {
+  assert.deepEqual(
+    changesIn(
+      ['baseline-saved', { via: 'init', permissions: RULES }],
+      ['settings-checked', { result: 'maybe', permissions: {} }],
+      ['settings-checked', { result: 'ok', permissions: RULES }],
+    ),
+    [
+      'Baseline saved by init',
+      `    - Added to 'deny': "Read(./.env)"`,
+      `A "settings-checked" entry whose details don't fit its type`,
+      'Settings checked: they match the baseline',
+    ],
+  );
+});
+
+test('rule text a terminal could act on is escaped in the changes', () => {
+  assert.deepEqual(changesIn(['baseline-saved', { via: 'init', permissions: { allow: ['Bash(\u{1b}[2K)'] } }]), [
+    'Baseline saved by init',
+    `    - Added to 'allow': "Bash(\\u001b[2K)"`,
+  ]);
 });
 
 /** A log of sound entries, as checkHistory returns it. */

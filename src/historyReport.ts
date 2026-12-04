@@ -1,7 +1,7 @@
 import { z } from 'zod';
-import { escapeForTerminal } from './diff.js';
+import { comparePermissions, escapeForTerminal, formatDriftReport } from './diff.js';
 import type { HistoryCheck, HistoryEntry } from './history.js';
-import { PermissionsSchema } from './types.js';
+import { PermissionsSchema, type Permissions } from './types.js';
 
 /**
  * Each kind of entry, with the details it must hold to be shown. These come
@@ -40,8 +40,10 @@ type Event = z.infer<typeof EventSchema>;
 /**
  * A project's history as text: a heading, then one line per entry in the
  * log's order, oldest first, with its time in `timeZone` (the system's by
- * default) and what happened. An entry whose details don't fit its type says
- * so instead.
+ * default) and what happened. Under each entry that shows the settings file's
+ * permissions, it lists what changed in them since the last entry that did,
+ * so the first lists every rule. An entry whose details don't fit its type
+ * says so instead, and shows no changes.
  */
 export function formatHistory(project: string, entries: readonly HistoryEntry[], timeZone?: string): string {
   const where = escapeForTerminal(project);
@@ -59,8 +61,40 @@ export function formatHistory(project: string, entries: readonly HistoryEntry[],
     hourCycle: 'h23',
     timeZoneName: 'longOffset',
   });
-  const lines = entries.map((entry) => `${formatTime(clock, entry.at)}  ${describeEntry(entry)}`);
+  // The settings file's permissions as the entries so far show them: none before the first.
+  let settings: Permissions = {};
+  const lines = entries.flatMap((entry) => {
+    const event = parseEvent(entry);
+    const line = `${formatTime(clock, entry.at)}  ${event === undefined ? malformed(entry) : describe(event)}`;
+    const shown = event === undefined ? undefined : settingsShown(event);
+    if (shown === undefined) {
+      return [line];
+    }
+    const changes = comparePermissions(settings, shown);
+    settings = shown;
+    if (changes.length === 0) {
+      return [line];
+    }
+    return [line, ...formatDriftReport(changes).split('\n').map((change) => `    ${change}`)];
+  });
   return [`History for ${where}`, '', ...lines].join('\n');
+}
+
+/**
+ * The settings file's permissions an entry shows: what a baseline was saved
+ * from, what a restore wrote, or what a check read, where a missing file or
+ * block means no rules. Undefined when the entry says nothing about them.
+ */
+function settingsShown(event: Event): Permissions | undefined {
+  switch (event.type) {
+    case 'baseline-saved':
+    case 'settings-restored':
+      return event.data.permissions;
+    case 'settings-checked':
+      return event.data.result === 'invalid-settings' ? undefined : (event.data.permissions ?? {});
+    default:
+      return undefined;
+  }
 }
 
 /**
@@ -98,9 +132,8 @@ function parseEvent(entry: HistoryEntry): Event | undefined {
   return event.success ? event.data : undefined;
 }
 
-function describeEntry(entry: HistoryEntry): string {
-  const event = parseEvent(entry);
-  return event === undefined ? `A "${entry.type}" entry whose details don't fit its type` : describe(event);
+function malformed(entry: HistoryEntry): string {
+  return `A "${entry.type}" entry whose details don't fit its type`;
 }
 
 function describe(event: Event): string {
