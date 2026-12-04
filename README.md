@@ -40,7 +40,7 @@ rules with one command. It is a tripwire, not a sandbox: read [Limitations](#lim
 Requires Node.js 22.22 or newer. policywatch isn't on npm yet, so install it from source:
 
 ```bash
-git clone https://github.com/PolicyCheck/cli.git policywatch && cd policywatch
+git clone https://github.com/Pactbolt/cli.git policywatch && cd policywatch
 npm install && npm run build && npm link
 ```
 
