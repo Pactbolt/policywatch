@@ -125,7 +125,8 @@ async function initProject(t: TestContext) {
 function startWatch(t: TestContext, cwd: string, home: string) {
   const child = spawn(process.execPath, [CLI_PATH, 'watch'], { cwd, env: cliEnv(home) });
   t.after(async () => {
-    if (child.exitCode === null) {
+    // A process ended by a signal has no exit code, only a signal code.
+    if (child.exitCode === null && child.signalCode === null) {
       child.kill();
       await once(child, 'exit');
     }
@@ -134,6 +135,15 @@ function startWatch(t: TestContext, cwd: string, home: string) {
   let searchFrom = 0;
   child.stdout.setEncoding('utf8').on('data', (chunk: string) => (output += chunk));
   child.stderr.setEncoding('utf8').on('data', (chunk: string) => (output += chunk));
+
+  /** Resolves with the exit code once the process ends. */
+  async function waitForExit(): Promise<number | null> {
+    const exit = once(child, 'exit').then(([code]) => code as number | null);
+    const timeout = delay(5_000, undefined, { ref: false }).then(() =>
+      assert.fail(`watch did not exit. Output so far:\n${output}`),
+    );
+    return child.exitCode ?? Promise.race([exit, timeout]);
+  }
 
   return {
     /** Waits for `pattern` in output printed after the previous match. */
@@ -158,13 +168,12 @@ function startWatch(t: TestContext, cwd: string, home: string) {
     /** Everything printed so far, stdout and stderr together. */
     output: (): string => output,
 
-    /** Resolves with the exit code once the process ends. */
-    async waitForExit(): Promise<number | null> {
-      const exit = once(child, 'exit').then(([code]) => code as number | null);
-      const timeout = delay(5_000, undefined, { ref: false }).then(() =>
-        assert.fail(`watch did not exit. Output so far:\n${output}`),
-      );
-      return child.exitCode ?? Promise.race([exit, timeout]);
+    waitForExit,
+
+    /** Sends `signal` to the watch process and resolves with its exit code. */
+    async kill(signal: NodeJS.Signals): Promise<number | null> {
+      child.kill(signal);
+      return waitForExit();
     },
   };
 }
@@ -664,4 +673,136 @@ test('revert still restores the settings when the history log cannot be written,
   assert.match(revert.stderr, RESTORE_NOT_RECORDED);
   assert.doesNotMatch(revert.stderr, /\n\s+at /);
   assert.deepEqual(JSON.parse(await readFile(settingsFile, 'utf8')), JSON.parse(SETTINGS));
+});
+
+// watch and the history log
+
+/** The type and data of each entry `watch` added after init's two, once the chain checks clean. */
+async function watchEntriesOf(home: string, project: string) {
+  const { entries, problems } = await historyOf(home, project);
+  assert.deepEqual(problems, []);
+  return entries.slice(2).map(({ type, data }) => ({ type, data }));
+}
+
+test('watch records the baseline it loaded when it starts, and q records that it stopped', async (t) => {
+  const { home, project } = await initProject(t);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+
+  watch.press('q');
+  assert.equal(await watch.waitForExit(), 0);
+  assert.deepEqual(await watchEntriesOf(home, project), [
+    { type: 'watch-started', data: { permissions: BASELINE_PERMISSIONS } },
+    { type: 'watch-stopped', data: { by: 'q' } },
+  ]);
+});
+
+test('Ctrl+C typed in watch records that it stopped', async (t) => {
+  const { home, project } = await initProject(t);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+
+  watch.press('\u{3}');
+  assert.equal(await watch.waitForExit(), 0);
+  assert.deepEqual((await watchEntriesOf(home, project)).at(-1), {
+    type: 'watch-stopped',
+    data: { by: 'ctrl-c' },
+  });
+});
+
+/** Signals that stop watch, as closing its terminal or `kill` would, and the exit code each gives. */
+const STOP_SIGNALS: [NodeJS.Signals, number][] = [
+  ['SIGTERM', 143],
+  ['SIGHUP', 129],
+  ['SIGINT', 130],
+];
+
+for (const [signal, code] of STOP_SIGNALS) {
+  test(`${signal} stops watch with exit code ${code}, and records that it stopped`, async (t) => {
+    const { home, project } = await initProject(t);
+    const watch = startWatch(t, project, home);
+    await watch.waitFor(/Settings match the baseline/);
+
+    assert.equal(await watch.kill(signal), code);
+    assert.deepEqual(await watchEntriesOf(home, project), [
+      { type: 'watch-started', data: { permissions: BASELINE_PERMISSIONS } },
+      { type: 'watch-stopped', data: { by: signal } },
+    ]);
+  });
+}
+
+/** Ways to start stopping watch, then a signal sent while it is still stopping. */
+const SECOND_STOPS: ['q' | NodeJS.Signals, NodeJS.Signals][] = [
+  ['SIGTERM', 'SIGTERM'],
+  ['SIGTERM', 'SIGINT'],
+  ['q', 'SIGTERM'],
+];
+
+for (const [first, second] of SECOND_STOPS) {
+  test(`${second} while watch is stopping after ${first} ends it at once`, async (t) => {
+    const { home, project } = await initProject(t);
+    const watch = startWatch(t, project, home);
+    await watch.waitFor(/Settings match the baseline/);
+    // Another writer holding the lock keeps the first stop waiting to record.
+    await writeFile(`${await historyFileOf(home, project)}.lock`, '');
+
+    if (first === 'q') {
+      watch.press('q');
+    } else {
+      void watch.kill(first);
+    }
+    await delay(300);
+    assert.equal(await watch.kill(second), null, 'watch should end by the signal, without an exit code');
+    assert.equal((await watchEntriesOf(home, project)).at(-1)?.type, 'watch-started');
+  });
+}
+
+test('watch ignores changes made while it is stopping', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+  const lock = `${await historyFileOf(home, project)}.lock`;
+  await writeFile(lock, ''); // keeps the stop waiting to record, so the change lands while it is stopping
+
+  watch.press('q');
+  await delay(100);
+  await writeFile(settingsFile, NO_RULES);
+  await delay(400); // long enough for the change to be seen and its check scheduled
+  await rm(lock);
+  assert.equal(await watch.waitForExit(), 0);
+  assert.doesNotMatch(watch.output(), /Policy Drift Detected/);
+  assert.equal((await watchEntriesOf(home, project)).at(-1)?.type, 'watch-stopped');
+});
+
+test('watch without a baseline creates no history log', async (t) => {
+  const home = await tempDir(t);
+  assert.equal(runCli(['watch'], { cwd: await tempDir(t), home }).status, 1);
+  assert.deepEqual(await readdir(home), []);
+});
+
+test('watch keeps watching when the history log cannot be written, says so, and exits 1 when stopped', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  await blockHistory(home);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(
+    /policywatch: Watching started, but it couldn't be recorded in the history log: Could not write .*\.jsonl/,
+  );
+  await watch.waitFor(/Settings match the baseline/);
+
+  await writeFile(settingsFile, NO_RULES);
+  await watch.waitFor(/Policy Drift Detected/);
+  watch.press('q');
+  await watch.waitFor(/policywatch: Watching stopped, but it couldn't be recorded in the history log: /);
+  assert.equal(await watch.waitForExit(), 1);
+});
+
+test('watch exits 1 when only its stop could not be recorded', async (t) => {
+  const { home, project } = await initProject(t);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+  await blockHistory(home);
+
+  watch.press('q');
+  await watch.waitFor(/policywatch: Watching stopped, but it couldn't be recorded in the history log: /);
+  assert.equal(await watch.waitForExit(), 1);
 });

@@ -1,4 +1,5 @@
 import { once } from 'node:events';
+import { constants } from 'node:os';
 import path from 'node:path';
 import chalk from 'chalk';
 import { watch, type FSWatcher } from 'chokidar';
@@ -25,6 +26,7 @@ import {
   type DriftFinding,
   type UnprotectedRule,
 } from './diff.js';
+import { appendEvent, type HistoryEvent } from './history.js';
 import type { Permissions, Settings } from './types.js';
 
 /**
@@ -53,6 +55,32 @@ const LOAD_KEYS = 'Press [y] to load it, or any other key to keep the current ba
 
 /** What raw terminal mode delivers for Ctrl+C instead of a signal. */
 const CTRL_C = '\u{3}';
+
+/** Signals that stop `watch`: Ctrl+C without raw mode, `kill`, and its terminal closing. */
+const STOP_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+
+/**
+ * Adds an event to a project's history log. If the log can't be written,
+ * prints that `done` wasn't recorded and returns false: what happened stands.
+ */
+export async function recordEvent(
+  stateDir: string,
+  project: string,
+  event: HistoryEvent,
+  done: string,
+): Promise<boolean> {
+  try {
+    await appendEvent(stateDir, project, event);
+    return true;
+  } catch (error) {
+    if (!(error instanceof PolicywatchError)) {
+      throw error;
+    }
+    const message = `${done}, but it couldn't be recorded in the history log: ${error.message}`;
+    console.error(formatError(new PolicywatchError(message, { cause: error })));
+    return false;
+  }
+}
 
 /**
  * Compares the settings file with the baseline. A deleted file counts as an
@@ -85,6 +113,10 @@ export async function checkSettings(baseline: Baseline, settingsFile: string): P
  * the baseline doesn't protect yet. Checks once at the start, then SETTLE_MS
  * after the last change to either file. Keys: r reverts, a accepts, l reviews
  * and loads a baseline file changed elsewhere, q or Ctrl+C quits.
+ *
+ * Records in the history log when it starts, with the baseline it loaded, and
+ * when it stops, by key or signal. If an entry can't be recorded it says so
+ * and keeps watching, then exits 1, so the gap in the log isn't missed.
  */
 export async function watchProject(projectDir: string, stateDir: string): Promise<FSWatcher> {
   let baseline = await readBaseline(projectDir, stateDir);
@@ -95,13 +127,21 @@ export async function watchProject(projectDir: string, stateDir: string): Promis
   let shown: string | undefined;
   /** The baseline file `l` showed, waiting for y to load it. */
   let pending: Baseline | undefined;
+  /** Set once an entry couldn't be recorded. */
+  let unrecorded = false;
+  let stopping = false;
+
+  async function record(event: HistoryEvent, done: string): Promise<boolean> {
+    const recorded = await recordEvent(stateDir, baseline.projectDir, event, done);
+    unrecorded ||= !recorded;
+    return recorded;
+  }
 
   /**
    * Prints the current state if it changed. A new alert clears the screen,
-   * except straight after a key action, which has just cleared it and printed
-   * its own messages.
+   * unless what is on it must stay: a key action's messages, or an error.
    */
-  async function report(afterAction = false): Promise<void> {
+  async function report(keepScreen = false): Promise<void> {
     if (baselineFileEvent) {
       baselineFileEvent = false;
       if (!(await holdsBaseline(stateDir, baseline))) {
@@ -123,7 +163,7 @@ export async function watchProject(projectDir: string, stateDir: string): Promis
     shown = text;
     // This replaces any load prompt on screen, so a y would no longer apply.
     pending = undefined;
-    if (alerts.length > 0 && !afterAction) {
+    if (alerts.length > 0 && !keepScreen) {
       console.clear();
     }
     console.log(text);
@@ -227,10 +267,14 @@ export async function watchProject(projectDir: string, stateDir: string): Promis
   });
   await once(watcher, 'ready');
 
-  let checks = report();
+  const started = await record(
+    { type: 'watch-started', data: { permissions: baseline.permissions } },
+    'Watching started',
+  );
+  let checks = report(!started);
   let timer: NodeJS.Timeout | undefined;
   watcher.on('all', (_event, changedPath) => {
-    if (changedPath !== settingsFile && changedPath !== baselineFile) {
+    if (stopping || (changedPath !== settingsFile && changedPath !== baselineFile)) {
       return;
     }
     if (changedPath === baselineFile) {
@@ -246,13 +290,37 @@ export async function watchProject(projectDir: string, stateDir: string): Promis
   });
   const stopKeys = listenForKeys((key) => {
     if (key === 'q' || key === CTRL_C) {
-      clearTimeout(timer);
-      stopKeys();
-      void watcher.close();
+      stop(key === 'q' ? 'q' : 'ctrl-c');
       return;
     }
     checks = checks.then(() => act(key));
   });
+
+  /**
+   * Stops after any check or action under way, recording why. A signal exits
+   * with the usual 128 + its number; otherwise watch exits 1 if an entry went
+   * unrecorded. A second signal while stopping ends the process at once.
+   */
+  function stop(by: string, signal?: (typeof STOP_SIGNALS)[number]): void {
+    stopping = true;
+    clearTimeout(timer);
+    stopKeys();
+    for (const name of STOP_SIGNALS) {
+      process.off(name, onSignal);
+    }
+    checks = checks.then(async () => {
+      await record({ type: 'watch-stopped', data: { by } }, 'Watching stopped');
+      await watcher.close();
+      process.exitCode = signal === undefined ? (unrecorded ? 1 : 0) : 128 + constants.signals[signal];
+    });
+  }
+  function onSignal(signal: (typeof STOP_SIGNALS)[number]): void {
+    stop(signal, signal);
+  }
+  for (const name of STOP_SIGNALS) {
+    process.once(name, onSignal);
+  }
+
   await checks;
   return watcher;
 }

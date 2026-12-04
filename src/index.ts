@@ -10,12 +10,13 @@ import {
   readBaseline,
   restoreSettings,
 } from './baseline.js';
-import { appendEvent, type HistoryEvent } from './history.js';
+import type { HistoryEvent } from './history.js';
 import type { Permissions } from './types.js';
 import {
   formatCorruptionWarning,
   formatError,
   printApprovedChanges,
+  recordEvent,
   warnIfNothingToProtect,
   watchProject,
 } from './watcher.js';
@@ -48,14 +49,7 @@ function ruleCounts(permissions: Permissions): string {
  * wasn't recorded and exits 1, so a gap in the log never goes unnoticed.
  */
 async function record(project: string, event: HistoryEvent, done: string): Promise<void> {
-  try {
-    await appendEvent(defaultStateDir(), project, event);
-  } catch (error) {
-    if (!(error instanceof PolicywatchError)) {
-      throw error;
-    }
-    const message = `${done}, but it couldn't be recorded in the history log: ${error.message}`;
-    console.error(formatError(new PolicywatchError(message, { cause: error })));
+  if (!(await recordEvent(defaultStateDir(), project, event, done))) {
     process.exitCode = 1;
   }
 }
