@@ -1,0 +1,413 @@
+import { once } from 'node:events';
+import path from 'node:path';
+import chalk from 'chalk';
+import { watch, type FSWatcher } from 'chokidar';
+import {
+  BaselineFileError,
+  BaselineMissingError,
+  baselinePath,
+  PolicywatchError,
+  readBaseline,
+  readSettingsIfPresent,
+  restoreSettings,
+  saveBaseline,
+  settingsPath,
+  SettingsFileError,
+  type Baseline,
+} from './baseline.js';
+import {
+  escapeForTerminal,
+  findChanges,
+  findDrift,
+  findUnprotectedRules,
+  formatDriftReport,
+  type Change,
+  type DriftFinding,
+  type UnprotectedRule,
+} from './diff.js';
+import type { Permissions, Settings } from './types.js';
+
+/**
+ * What one check of the settings file against the baseline found. An ok
+ * result lists the deny and ask rules the baseline doesn't protect yet.
+ */
+export type CheckResult =
+  | { kind: 'ok'; unprotected: UnprotectedRule[] }
+  | { kind: 'drift'; findings: DriftFinding[]; settingsDeleted: boolean }
+  | { kind: 'invalid-settings'; reason: string };
+
+/** A check result that needs the user's attention. */
+export type Problem = Exclude<CheckResult, { kind: 'ok' }>;
+
+const ACTION =
+  "Action required: Run 'policywatch revert' to restore safety, " +
+  "or 'policywatch accept' to acknowledge the new state.";
+
+/** How long to wait after the last file event before checking, so a write in progress can finish. */
+const SETTLE_MS = 100;
+
+const KEY_HELP = 'Press [r] to revert, [a] to accept, [q] to quit.';
+const TAMPER_KEY_HELP =
+  'Press [l] to review and load the new baseline, [r] to revert, [a] to accept, [q] to quit.';
+const LOAD_KEYS = 'Press [y] to load it, or any other key to keep the current baseline.';
+
+/** What raw terminal mode delivers for Ctrl+C instead of a signal. */
+const CTRL_C = '\u{3}';
+
+/**
+ * Compares the settings file with the baseline. A deleted file counts as an
+ * empty one, so its deny and ask rules show as removed. A file that can't be
+ * parsed is its own problem, since Claude Code may not be applying it.
+ */
+export async function checkSettings(baseline: Baseline, settingsFile: string): Promise<CheckResult> {
+  let settings: Settings | undefined;
+  try {
+    settings = await readSettingsIfPresent(settingsFile);
+  } catch (error) {
+    if (error instanceof SettingsFileError) {
+      return { kind: 'invalid-settings', reason: error.message };
+    }
+    throw error;
+  }
+  const current = settings?.permissions ?? {};
+  const findings = findDrift(baseline.permissions, current);
+  if (findings.length === 0) {
+    return { kind: 'ok', unprotected: findUnprotectedRules(baseline.permissions, current) };
+  }
+  return { kind: 'drift', findings, settingsDeleted: settings === undefined };
+}
+
+/**
+ * Watches a project's settings against the baseline loaded now, printing an
+ * alert whenever they drift or the baseline file on disk stops matching it.
+ * Keeping its own copy means rewriting the baseline file can't change what is
+ * checked. With nothing to alert about, it still lists any deny or ask rules
+ * the baseline doesn't protect yet. Checks once at the start, then SETTLE_MS
+ * after the last change to either file. Keys: r reverts, a accepts, l reviews
+ * and loads a baseline file changed elsewhere, q or Ctrl+C quits.
+ */
+export async function watchProject(projectDir: string, stateDir: string): Promise<FSWatcher> {
+  let baseline = await readBaseline(projectDir, stateDir);
+  const settingsFile = settingsPath(baseline.projectDir);
+  const baselineFile = baselinePath(stateDir, baseline.projectDir);
+  let baselineFileEvent = false;
+  let baselineChanged = false;
+  let shown: string | undefined;
+  /** The baseline file `l` showed, waiting for y to load it. */
+  let pending: Baseline | undefined;
+
+  /**
+   * Prints the current state if it changed. A new alert clears the screen,
+   * except straight after a key action, which has just cleared it and printed
+   * its own messages.
+   */
+  async function report(afterAction = false): Promise<void> {
+    if (baselineFileEvent) {
+      baselineFileEvent = false;
+      if (!(await holdsBaseline(stateDir, baseline))) {
+        baselineChanged = true;
+      }
+    }
+    const result = await checkSettings(baseline, settingsFile);
+    const alerts = [
+      ...(baselineChanged ? [formatTamperAlert(baselineFile)] : []),
+      ...(result.kind === 'ok' ? [] : [formatAlert(result)]),
+    ];
+    const text =
+      alerts.length > 0
+        ? [...alerts, chalk.bold(baselineChanged ? TAMPER_KEY_HELP : KEY_HELP)].join('\n\n')
+        : formatNoAlert(baseline.projectDir, result.kind === 'ok' ? result.unprotected : []);
+    if (text === shown) {
+      return;
+    }
+    shown = text;
+    // This replaces any load prompt on screen, so a y would no longer apply.
+    pending = undefined;
+    if (alerts.length > 0 && !afterAction) {
+      console.clear();
+    }
+    console.log(text);
+  }
+
+  /** r restores the settings from the baseline in memory, which a tampered baseline file can't affect. */
+  async function revert(): Promise<void> {
+    const { corruption } = await restoreSettings(baseline);
+    if (corruption !== undefined) {
+      console.error(formatCorruptionWarning(settingsFile, corruption));
+    }
+    console.log(chalk.green('✔ Restored the baseline permissions.'));
+  }
+
+  /** a approves the current settings: it lists the changes, saves them, and makes them the baseline in memory too. */
+  async function accept(): Promise<void> {
+    const permissions = (await readSettingsIfPresent(settingsFile))?.permissions ?? {};
+    printApprovedChanges(findChanges(baseline.permissions, permissions));
+    ({ baseline } = await saveBaseline(stateDir, baseline.projectDir, permissions));
+    baselineChanged = false;
+    console.log(chalk.green('✔ Baseline updated.'));
+    warnIfNothingToProtect(permissions);
+  }
+
+  /** l shows what loading the changed baseline file would change, if it passes its checks. */
+  async function offerLoad(): Promise<void> {
+    const candidate = await readBaseline(baseline.projectDir, stateDir);
+    console.log(formatLoadPrompt(findChanges(baseline.permissions, candidate.permissions)));
+    pending = candidate;
+  }
+
+  /** After l: loads the baseline it showed, or keeps the current one when `candidate` is undefined. */
+  async function finishLoad(candidate: Baseline | undefined): Promise<void> {
+    pending = undefined;
+    if (candidate === undefined) {
+      console.log('Kept the current baseline.');
+      return;
+    }
+    baseline = candidate;
+    // If the file changed again after l, it no longer holds what was loaded, so it stays flagged.
+    baselineChanged = !(await holdsBaseline(stateDir, baseline));
+    console.log(chalk.green('✔ Loaded the new baseline.'));
+  }
+
+  /** What a key does now, if anything. After l, y loads and any other key keeps. */
+  function actionFor(key: string): (() => Promise<void>) | undefined {
+    if (pending !== undefined) {
+      const candidate = pending;
+      return () => finishLoad(key === 'y' ? candidate : undefined);
+    }
+    switch (key) {
+      case 'r':
+        return revert;
+      case 'a':
+        return accept;
+      case 'l':
+        return baselineChanged ? offerLoad : undefined;
+      default:
+        return undefined;
+    }
+  }
+
+  async function act(key: string): Promise<void> {
+    const action = actionFor(key);
+    if (action === undefined) {
+      return;
+    }
+    const status = shown;
+    console.clear();
+    shown = undefined;
+    try {
+      await action();
+    } catch (error) {
+      if (!(error instanceof PolicywatchError)) {
+        throw error;
+      }
+      console.error(formatError(error));
+    }
+    if (pending === undefined) {
+      await report(true);
+    } else {
+      // The load prompt stays until a key, or until a change makes report print something new.
+      shown = status;
+    }
+  }
+
+  // Watch from the project folder down, ignoring everything but these paths, so
+  // a file, or the whole .claude folder, deleted and created again is still seen.
+  const baselinesDir = path.dirname(baselineFile);
+  const watched = new Set([
+    baseline.projectDir,
+    path.dirname(settingsFile),
+    settingsFile,
+    baselinesDir,
+    baselineFile,
+  ]);
+  const watcher = watch([baseline.projectDir, baselinesDir], {
+    ignoreInitial: true,
+    depth: 1,
+    ignored: (candidate: string) => !watched.has(candidate),
+  });
+  await once(watcher, 'ready');
+
+  let checks = report();
+  let timer: NodeJS.Timeout | undefined;
+  watcher.on('all', (_event, changedPath) => {
+    if (changedPath !== settingsFile && changedPath !== baselineFile) {
+      return;
+    }
+    if (changedPath === baselineFile) {
+      baselineFileEvent = true;
+    }
+    clearTimeout(timer);
+    // Checks and key actions run one at a time. A failure there is a bug: its
+    // rejection goes unhandled and stops the process rather than leaving it
+    // watching blind.
+    timer = setTimeout(() => {
+      checks = checks.then(() => report());
+    }, SETTLE_MS);
+  });
+  const stopKeys = listenForKeys((key) => {
+    if (key === 'q' || key === CTRL_C) {
+      clearTimeout(timer);
+      stopKeys();
+      void watcher.close();
+      return;
+    }
+    checks = checks.then(() => act(key));
+  });
+  await checks;
+  return watcher;
+}
+
+/** Whether the baseline file on disk still holds `baseline`. */
+async function holdsBaseline(stateDir: string, baseline: Baseline): Promise<boolean> {
+  try {
+    return (await readBaseline(baseline.projectDir, stateDir)).hash === baseline.hash;
+  } catch (error) {
+    if (error instanceof BaselineMissingError || error instanceof BaselineFileError) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/** Calls `onKey` with each key typed on stdin. Returns a function that stops listening. */
+function listenForKeys(onKey: (key: string) => void): () => void {
+  const { stdin } = process;
+  if (stdin.isTTY) {
+    stdin.setRawMode(true);
+  }
+  stdin.setEncoding('utf8');
+  const onData = (chunk: string): void => {
+    for (const key of chunk) {
+      onKey(key.toLowerCase());
+    }
+  };
+  stdin.on('data', onData);
+  return () => {
+    stdin.off('data', onData);
+    if (stdin.isTTY) {
+      stdin.setRawMode(false);
+    }
+    // pause() isn't enough: the stream reads ahead again, and an open stdin
+    // would keep the process running after q.
+    stdin.destroy();
+  };
+}
+
+/** Lists the changes `accept` is approving, or says there is no valid baseline to compare with. */
+export function printApprovedChanges(changes: Change[] | undefined): void {
+  if (changes === undefined) {
+    console.log(
+      chalk.yellow('No valid baseline to compare with, so there are no changes to show.'),
+    );
+  } else if (changes.length > 0) {
+    console.log(chalk.yellow('Approving these changes:'));
+    console.log(formatDriftReport(changes));
+  }
+}
+
+/** Without deny or ask rules in the baseline, no rule can ever be reported as removed. */
+export function warnIfNothingToProtect(permissions: Permissions): void {
+  const { deny = [], ask = [] } = permissions;
+  if (deny.length === 0 && ask.length === 0) {
+    console.error(
+      chalk.yellow(
+        '⚠ This baseline has no deny or ask rules, so there are none to protect from removal. ' +
+          "To protect some, add them to .claude/settings.local.json and run 'policywatch accept'.",
+      ),
+    );
+  }
+}
+
+/** The warning for a settings file that revert had to replace whole. */
+export function formatCorruptionWarning(settingsFile: string, corruption: string): string {
+  return chalk.red(
+    `⚠ ${settingsFile} was corrupted (${escapeForTerminal(corruption)}), so it was ` +
+      "replaced with only the baseline's permissions. Any other settings it held are gone.",
+  );
+}
+
+/** An expected error, ready to print. Messages can quote file contents, so they are escaped. */
+export function formatError(error: PolicywatchError): string {
+  return chalk.red(`policywatch: ${error.message.split('\n').map(escapeForTerminal).join('\n')}`);
+}
+
+/** The red alert for a problem, ready to print. */
+export function formatAlert(problem: Problem): string {
+  return [
+    banner('Policy Drift Detected'),
+    '',
+    chalk.red(summary(problem)),
+    ...details(problem),
+    '',
+    chalk.red.bold(ACTION),
+  ].join('\n');
+}
+
+/** What `watch` shows when there is nothing to alert about. */
+function formatNoAlert(projectDir: string, unprotected: readonly UnprotectedRule[]): string {
+  if (unprotected.length > 0) {
+    return formatUnprotectedNotice(unprotected);
+  }
+  return chalk.green(
+    `✔ Settings match the baseline for ${projectDir}. Watching for changes; press q to quit.`,
+  );
+}
+
+/** The yellow notice for deny or ask rules the baseline doesn't protect yet. */
+export function formatUnprotectedNotice(rules: readonly UnprotectedRule[]): string {
+  return [
+    chalk.yellow("⚠ These rules aren't in the baseline, so removing them won't raise an alert:"),
+    formatDriftReport(rules),
+    chalk.yellow('Press [a] to add them to the baseline, or [q] to quit.'),
+  ].join('\n');
+}
+
+/** What loading the baseline file on disk would change, and how to confirm it. */
+export function formatLoadPrompt(changes: readonly Change[]): string {
+  const lines =
+    changes.length > 0
+      ? [
+          chalk.yellow('Loading the baseline file from disk would make these changes:'),
+          formatDriftReport(changes),
+          chalk.yellow('Only load it if you made these changes yourself.'),
+        ]
+      : [chalk.yellow('Loading the baseline file from disk changes none of the rules policywatch checks.')];
+  return [...lines, chalk.bold(LOAD_KEYS)].join('\n');
+}
+
+/** The red alert for a baseline file that changed on disk while `watch` was running. */
+export function formatTamperAlert(baselineFile: string): string {
+  return [
+    banner('Baseline file tampered with on disk'),
+    '',
+    chalk.red(`${baselineFile} changed while policywatch was watching.`),
+    chalk.red('policywatch is still checking against the baseline it already had.'),
+    '',
+    chalk.red.bold(
+      "If you ran 'policywatch accept', press [l] to review the new baseline and load it. " +
+        "If you didn't, find out what changed it before you trust it.",
+    ),
+  ].join('\n');
+}
+
+function banner(title: string): string {
+  return chalk.bgRed.white.bold(` 🚨 [policywatch] SECURITY ALERT: ${title} `);
+}
+
+function summary(problem: Problem): string {
+  switch (problem.kind) {
+    case 'drift':
+      return problem.settingsDeleted
+        ? '.claude/settings.local.json was deleted, removing these rules:'
+        : 'Permission rules changed since your baseline was saved:';
+    case 'invalid-settings':
+      return ".claude/settings.local.json can't be read, so Claude Code may not be applying its rules:";
+  }
+}
+
+function details(problem: Problem): string[] {
+  if (problem.kind === 'drift') {
+    return formatDriftReport(problem.findings).split('\n');
+  }
+  return problem.reason.split('\n').map((line) => `  ${escapeForTerminal(line)}`);
+}
