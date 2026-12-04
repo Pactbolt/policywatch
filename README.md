@@ -135,8 +135,17 @@ was you, run `policywatch accept`. A false alarm is cheaper than a missed one.
   baseline file while `watch` is running can't change what it checks against, and triggers an alert
   of its own. Pressing `l` shows what the new file would change, and `watch` loads it only after
   you press `y`.
-- Every write policywatch makes goes to a temporary file that is then renamed into place, so nothing
-  ever reads a half-written file.
+- `init`, `accept` and `revert` also add an entry to the project's history log,
+  `~/.policywatch/history/<SHA-256 of the project path>.jsonl`, readable only by you. Each entry is
+  one line of JSON holding a full copy of the permissions at that moment. A `revert` entry also
+  holds the `permissions` block it replaced. Actions taken inside `watch` aren't recorded yet.
+- Each entry includes the SHA-256 hash of the entry before it, so editing, reordering or removing
+  entries in the middle of the log breaks the chain. Entries are only ever appended, one writer at a
+  time. If the last line is damaged, say by a crash, it is kept and a new chain starts after it,
+  noting which line was damaged.
+- If the log can't be written, the action still happens, but the command prints an error and exits 1.
+- Baselines and settings are written to a temporary file that is then renamed into place, so
+  nothing ever reads a half-written file.
 - Rule text in alerts is escaped, so a crafted rule can't use terminal escape codes to clear the
   screen or disguise the alert.
 
@@ -145,8 +154,8 @@ was you, run `policywatch accept`. A false alarm is cheaper than a missed one.
 policywatch makes a quiet change loud. It does not make a determined attacker powerless.
 
 - **It runs as you, like the hooks it watches.** A hook that knows about policywatch can stop the
-  watcher, or rewrite the baseline and its hash before `watch` starts. The hash detects damage and
-  careless edits. It is not a signature.
+  watcher, rewrite the baseline and its hash before `watch` starts, or rewrite the history log with
+  a fresh chain. The hashes detect damage and careless edits. They are not signatures.
 - **It only catches what happens while `watch` is running**, plus anything still different when it
   starts. A rule removed and put back while it was stopped goes unnoticed.
 - **It watches one file:** `.claude/settings.local.json`. Claude Code also reads permissions from
@@ -159,9 +168,16 @@ policywatch makes a quiet change loud. It does not make a determined attacker po
 policywatch runs 100% locally. It has zero network requests, zero telemetry, and never reads your
 source code. It only watches Claude's configuration files.
 
-To be precise: the only files it opens are `.claude/settings.local.json` and its own baselines in
-`~/.policywatch/`. To notice the `.claude` folder being deleted and recreated, it also watches your
-project folder's top-level entries for changes, but it never opens them.
+To be precise: the only files it opens are `.claude/settings.local.json` and its own baselines,
+history logs and lock files in `~/.policywatch/`. To notice the `.claude` folder being deleted and
+recreated, it also watches your project folder's top-level entries for changes, but it never opens
+them.
+
+The history log keeps every set of permissions policywatch saves or restores, with no expiry. Nothing
+else from your settings file, such as `env`, is ever written to it. But permission rules can hold
+secrets themselves: when you let Claude Code always allow a command, the `allow` rule it saves can
+contain the command itself, including any token typed into it. The log then keeps that token too. To
+remove it, delete the project's file in `~/.policywatch/history/`, which deletes its history as well.
 
 ## License
 
