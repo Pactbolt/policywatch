@@ -1,0 +1,118 @@
+import { z } from 'zod';
+import { escapeForTerminal } from './diff.js';
+import type { HistoryEntry } from './history.js';
+import { PermissionsSchema } from './types.js';
+
+/**
+ * Each kind of entry, with the details it must hold to be shown. These come
+ * from a file, so they are checked rather than trusted. Details a later
+ * version adds are ignored.
+ */
+const EventSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('history-started'), data: z.object({}) }),
+  z.object({ type: z.literal('history-restarted'), data: z.object({ damagedLine: z.number().int().positive() }) }),
+  z.object({
+    type: z.literal('baseline-saved'),
+    data: z.object({ via: z.enum(['init', 'accept', 'watch']), permissions: PermissionsSchema }),
+  }),
+  z.object({ type: z.literal('baseline-loaded'), data: z.object({ permissions: PermissionsSchema }) }),
+  z.object({
+    type: z.literal('baseline-tampered'),
+    data: z.object({ file: z.enum(['valid', 'missing', 'invalid']), permissions: PermissionsSchema.nullable() }),
+  }),
+  z.object({
+    type: z.literal('settings-checked'),
+    data: z.object({ result: z.enum(['ok', 'drift', 'invalid-settings']), permissions: PermissionsSchema.nullable() }),
+  }),
+  z.object({
+    type: z.literal('settings-restored'),
+    data: z.object({ via: z.enum(['revert', 'watch']), permissions: PermissionsSchema, corrupted: z.boolean() }),
+  }),
+  z.object({ type: z.literal('watch-started'), data: z.object({ permissions: PermissionsSchema }) }),
+  z.object({
+    type: z.literal('watch-stopped'),
+    data: z.object({ by: z.enum(['q', 'ctrl-c', 'SIGINT', 'SIGTERM', 'SIGHUP']) }),
+  }),
+]);
+
+type Event = z.infer<typeof EventSchema>;
+
+/**
+ * A project's history as text: a heading, then one line per entry in the
+ * log's order, oldest first, with its time in `timeZone` (the system's by
+ * default) and what happened. An entry whose details don't fit its type says
+ * so instead.
+ */
+export function formatHistory(project: string, entries: readonly HistoryEntry[], timeZone?: string): string {
+  const where = escapeForTerminal(project);
+  if (entries.length === 0) {
+    return `No history recorded for ${where} yet.`;
+  }
+  const clock = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+    timeZoneName: 'longOffset',
+  });
+  const lines = entries.map((entry) => `${formatTime(clock, entry.at)}  ${describeEntry(entry)}`);
+  return [`History for ${where}`, '', ...lines].join('\n');
+}
+
+/** `at` on `clock`, such as `2026-12-05 05:00:00 +05:30`. */
+function formatTime(clock: Intl.DateTimeFormat, at: string): string {
+  const parts = clock.formatToParts(new Date(at));
+  const part = (type: Intl.DateTimeFormatPartTypes): string => parts.find((p) => p.type === type)?.value ?? '';
+  // The offset reads "GMT+05:30", or "GMT" alone in some versions of ICU when it is zero.
+  const offset = part('timeZoneName').replace('GMT', '') || '+00:00';
+  return `${part('year')}-${part('month')}-${part('day')} ${part('hour')}:${part('minute')}:${part('second')} ${offset}`;
+}
+
+function describeEntry(entry: HistoryEntry): string {
+  const event = EventSchema.safeParse({ type: entry.type, data: entry.data });
+  return event.success ? describe(event.data) : `A "${entry.type}" entry whose details don't fit its type`;
+}
+
+function describe(event: Event): string {
+  switch (event.type) {
+    case 'history-started':
+      return 'History started';
+    case 'history-restarted':
+      return `History restarted after line ${event.data.damagedLine}, which was damaged`;
+    case 'baseline-saved':
+      return `Baseline saved by ${event.data.via === 'watch' ? 'a in watch' : event.data.via}`;
+    case 'baseline-loaded':
+      return 'Baseline loaded by l then y in watch';
+    case 'baseline-tampered':
+      return {
+        valid: 'Baseline file changed outside policywatch',
+        missing: 'Baseline file deleted outside policywatch',
+        invalid: 'Baseline file changed outside policywatch, and is no longer valid',
+      }[event.data.file];
+    case 'settings-checked':
+      return `Settings checked: ${describeCheck(event.data)}`;
+    case 'settings-restored':
+      return (
+        `Settings restored by ${event.data.via === 'watch' ? 'r in watch' : 'revert'}` +
+        (event.data.corrupted ? ', replacing a corrupted file' : '')
+      );
+    case 'watch-started':
+      return 'watch started';
+    case 'watch-stopped':
+      return `watch stopped by ${event.data.by === 'ctrl-c' ? 'Ctrl+C' : event.data.by}`;
+  }
+}
+
+function describeCheck({ result, permissions }: Extract<Event, { type: 'settings-checked' }>['data']): string {
+  if (result === 'invalid-settings') {
+    return "the settings file can't be read";
+  }
+  if (permissions === null) {
+    return `no permissions found, which ${result === 'ok' ? 'matches' : 'drifts from'} the baseline`;
+  }
+  return `they ${result === 'ok' ? 'match' : 'drift from'} the baseline`;
+}
