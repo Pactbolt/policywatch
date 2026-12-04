@@ -1,0 +1,32 @@
+{
+  "name": "policywatch",
+  "version": "0.1.0",
+  "description": "Detects and reverts unauthorised changes to Claude Code permission rules.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "policywatch": "dist/src/index.js"
+  },
+  "files": [
+    "dist/src"
+  ],
+  "engines": {
+    "node": ">=22.22"
+  },
+  "scripts": {
+    "prebuild": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "tsc",
+    "test": "npm run build && node --test \"dist/test/**/*.test.js\"",
+    "prepublishOnly": "npm test"
+  },
+  "dependencies": {
+    "chalk": "6.0.1",
+    "chokidar": "6.0.0",
+    "commander": "15.1.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "typescript": "7.0.2"
+  }
+}
