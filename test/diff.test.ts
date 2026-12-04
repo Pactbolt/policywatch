@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { findChanges, findDrift, findUnprotectedRules, formatDriftReport } from '../src/diff.js';
+import { comparePermissions, findChanges, findDrift, findUnprotectedRules, formatDriftReport } from '../src/diff.js';
 import type { Permissions } from '../src/types.js';
 
 const baseline: Permissions = {
@@ -118,6 +118,95 @@ test('an emptied permissions block reports every deny and ask rule', () => {
 test('a rule listed twice in the baseline is reported once', () => {
   const findings = findDrift({ deny: ['Bash(curl:*)', 'Bash(curl:*)'] }, {});
   assert.deepEqual(findings, [{ kind: 'removed', field: 'deny', value: 'Bash(curl:*)' }]);
+});
+
+test('comparePermissions finds nothing when only the order of rules or keys differs', () => {
+  const before: Permissions = { ...baseline, futureKey: { a: 1, b: [1, 2] } };
+  const after: Permissions = { futureKey: { b: [1, 2], a: 1 }, ...baseline, deny: ['Read(./secrets/**)', 'Bash(rm -rf *)'] };
+  assert.deepEqual(comparePermissions(before, after), []);
+});
+
+test('comparePermissions lists rules removed from and added to every list, loosening or not, in a fixed order', () => {
+  const after: Permissions = {
+    allow: ['Bash(*)'],
+    deny: ['Bash(rm -rf *)', 'WebFetch'],
+    ask: ['Bash(git push:*)'],
+    defaultMode: 'default',
+    additionalDirectories: ['/'],
+  };
+  const changes = comparePermissions(baseline, after);
+  assert.deepEqual(changes, [
+    { kind: 'removed', field: 'deny', value: 'Read(./secrets/**)' },
+    { kind: 'added', field: 'deny', value: 'WebFetch' },
+    { kind: 'removed', field: 'ask', value: 'Read(./.env)' },
+    { kind: 'added', field: 'ask', value: 'Bash(git push:*)' },
+    { kind: 'removed', field: 'allow', value: 'Bash(npm test)' },
+    { kind: 'added', field: 'allow', value: 'Bash(*)' },
+    { kind: 'removed', field: 'additionalDirectories', value: '../shared' },
+    { kind: 'added', field: 'additionalDirectories', value: '/' },
+  ]);
+  assert.match(formatDriftReport(changes), /^- Removed from 'allow': "Bash\(npm test\)"$/m);
+});
+
+test('comparePermissions lists a mode that is set, changed or unset', () => {
+  const changes = comparePermissions(
+    { defaultMode: 'default', disableBypassPermissionsMode: 'disable' },
+    { defaultMode: 'acceptEdits' },
+  );
+  assert.deepEqual(changes, [
+    { kind: 'changed', field: 'defaultMode', from: 'default', to: 'acceptEdits' },
+    { kind: 'changed', field: 'disableBypassPermissionsMode', from: 'disable', to: undefined },
+  ]);
+  assert.equal(
+    formatDriftReport(comparePermissions({}, { disableBypassPermissionsMode: 'disable' })),
+    `- Changed 'disableBypassPermissionsMode': (unset) → "disable"`,
+  );
+});
+
+test('comparePermissions from no permissions lists every rule as added', () => {
+  assert.deepEqual(comparePermissions({}, baseline), [
+    { kind: 'added', field: 'deny', value: 'Bash(rm -rf *)' },
+    { kind: 'added', field: 'deny', value: 'Read(./secrets/**)' },
+    { kind: 'added', field: 'ask', value: 'Read(./.env)' },
+    { kind: 'added', field: 'allow', value: 'Bash(npm test)' },
+    { kind: 'added', field: 'additionalDirectories', value: '../shared' },
+    { kind: 'changed', field: 'defaultMode', from: undefined, to: 'default' },
+  ]);
+});
+
+test('comparePermissions counts a rule listed twice once', () => {
+  assert.deepEqual(comparePermissions({ deny: ['WebFetch', 'WebFetch'] }, { allow: ['Bash(*)', 'Bash(*)'] }), [
+    { kind: 'removed', field: 'deny', value: 'WebFetch' },
+    { kind: 'added', field: 'allow', value: 'Bash(*)' },
+  ]);
+});
+
+test('comparePermissions lists keys it does not check yet after the modes, by name, with their values', () => {
+  const changes = comparePermissions(
+    { zebra: { level: 1 }, defaultMode: 'default' },
+    { zebra: { level: 2 }, apple: true, defaultMode: 'plan', disableBypassPermissionsMode: 'disable' },
+  );
+  assert.deepEqual(changes, [
+    { kind: 'changed', field: 'defaultMode', from: 'default', to: 'plan' },
+    { kind: 'changed', field: 'disableBypassPermissionsMode', from: undefined, to: 'disable' },
+    { kind: 'changed', field: 'apple', from: undefined, to: true },
+    { kind: 'changed', field: 'zebra', from: { level: 1 }, to: { level: 2 } },
+  ]);
+  assert.equal(
+    formatDriftReport(changes),
+    [
+      `- Changed 'defaultMode': "default" → "plan"`,
+      `- Changed 'disableBypassPermissionsMode': (unset) → "disable"`,
+      `- Changed 'apple': (unset) → true`,
+      `- Changed 'zebra': {"level":1} → {"level":2}`,
+    ].join('\n'),
+  );
+});
+
+test('comparePermissions output escapes a key name and value that a terminal could act on', () => {
+  const report = formatDriftReport(comparePermissions({}, { 'key\u{1b}[2K': 'value\u{202e}' }));
+  assert.equal(report, `- Changed 'key\\u001b[2K': (unset) → "value\\u202e"`);
+  assert.doesNotMatch(report, /[\u{0}-\u{1f}\u{7f}-\u{9f}\u{2028}-\u{202e}]/u);
 });
 
 test('escapes characters that could rewrite or hide the alert in a terminal', () => {

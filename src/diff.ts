@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { Permissions } from './types.js';
 
 /** One way the current permissions have loosened or moved away from the baseline. */
@@ -16,6 +17,49 @@ export type UnprotectedRule = { kind: 'added'; field: 'deny' | 'ask'; value: str
 
 /** A difference from the baseline that accept shows before saving. */
 export type Change = DriftFinding | UnprotectedRule;
+
+/** The permissions that hold lists of rules or directories, in the order changes to them are listed. */
+const LIST_FIELDS = ['deny', 'ask', 'allow', 'additionalDirectories'] as const;
+
+/** The permissions that hold one value, listed after the lists. */
+const MODE_FIELDS = ['defaultMode', 'disableBypassPermissionsMode'];
+
+/**
+ * Any difference between two sets of permissions, whether it loosens them or
+ * not. A `changed` field may be a key policywatch doesn't check yet, so its
+ * values can be any JSON.
+ */
+export type PermissionChange =
+  | { kind: 'removed' | 'added'; field: (typeof LIST_FIELDS)[number]; value: string }
+  | { kind: 'changed'; field: string; from: unknown; to: unknown };
+
+/**
+ * Every difference between two sets of permissions, loosening or not: the
+ * rules and directories removed from and added to each list, then each mode
+ * that changed, then any other key that changed, by name. The order of rules
+ * and of keys is ignored, and a rule listed twice counts once.
+ */
+export function comparePermissions(before: Permissions, after: Permissions): PermissionChange[] {
+  const changes: PermissionChange[] = [];
+  for (const field of LIST_FIELDS) {
+    for (const value of missingFrom(before[field], after[field])) {
+      changes.push({ kind: 'removed', field, value });
+    }
+    for (const value of missingFrom(after[field], before[field])) {
+      changes.push({ kind: 'added', field, value });
+    }
+  }
+  const known = new Set<string>([...LIST_FIELDS, ...MODE_FIELDS]);
+  const others = [...new Set([...Object.keys(before), ...Object.keys(after)])]
+    .filter((key) => !known.has(key))
+    .sort();
+  for (const field of [...MODE_FIELDS, ...others]) {
+    if (!isDeepStrictEqual(before[field], after[field])) {
+      changes.push({ kind: 'changed', field, from: before[field], to: after[field] });
+    }
+  }
+  return changes;
+}
 
 /**
  * Compares the current permissions with the baseline. Reports deny and ask
@@ -69,7 +113,7 @@ export function findChanges(baseline: Permissions, current: Permissions): Change
 }
 
 /** One line per change, such as `- Removed from 'ask': "Read(./.env)"`. */
-export function formatDriftReport(findings: readonly Change[]): string {
+export function formatDriftReport(findings: readonly PermissionChange[]): string {
   return findings.map(formatFinding).join('\n');
 }
 
@@ -79,18 +123,19 @@ function missingFrom(source: readonly string[] = [], target: readonly string[] =
   return [...new Set(source)].filter((value) => !present.has(value));
 }
 
-function formatFinding(finding: Change): string {
+function formatFinding(finding: PermissionChange): string {
   switch (finding.kind) {
     case 'removed':
       return `- Removed from '${finding.field}': ${quote(finding.value)}`;
     case 'added':
       return `- Added to '${finding.field}': ${quote(finding.value)}`;
     case 'changed':
-      return `- Changed '${finding.field}': ${quote(finding.from)} → ${quote(finding.to)}`;
+      return `- Changed '${escapeForTerminal(finding.field)}': ${quote(finding.from)} → ${quote(finding.to)}`;
   }
 }
 
-function quote(value: string | undefined): string {
+/** A value as JSON, made safe for a terminal, or `(unset)`. */
+function quote(value: unknown): string {
   return value === undefined ? '(unset)' : escapeForTerminal(JSON.stringify(value));
 }
 
