@@ -138,11 +138,15 @@ function startWatch(t: TestContext, cwd: string, home: string) {
 
   /** Resolves with the exit code once the process ends. */
   async function waitForExit(): Promise<number | null> {
+    // A timeout started with nothing to wait for would fail later, with no test to catch it.
+    if (child.exitCode !== null) {
+      return child.exitCode;
+    }
     const exit = once(child, 'exit').then(([code]) => code as number | null);
     const timeout = delay(5_000, undefined, { ref: false }).then(() =>
       assert.fail(`watch did not exit. Output so far:\n${output}`),
     );
-    return child.exitCode ?? Promise.race([exit, timeout]);
+    return Promise.race([exit, timeout]);
   }
 
   return {
@@ -1026,6 +1030,8 @@ test('l then y in watch records the baseline it loaded', async (t) => {
     STARTUP_CHECK,
     { type: 'settings-checked', data: { result: 'drift', permissions: {} } },
     { type: 'baseline-saved', data: { via: 'accept', permissions: {} } },
+    // watch didn't write the file accept saved, so it records the change too.
+    { type: 'baseline-tampered', data: { file: 'valid', permissions: {} } },
     { type: 'baseline-loaded', data: { permissions: {} } },
     { type: 'settings-checked', data: { result: 'ok', permissions: {} } },
     { type: 'watch-stopped', data: { by: 'q' } },
@@ -1046,8 +1052,116 @@ test('l then any other key in watch records nothing', async (t) => {
   const entries = await quitWatch(watch, home, project);
   assert.deepEqual(
     entries.map(({ type }) => type),
-    ['watch-started', 'settings-checked', 'watch-stopped'],
+    ['watch-started', 'settings-checked', 'baseline-tampered', 'watch-stopped'],
   );
+});
+
+/** What watch records when `forgeBaseline` rewrites the baseline file. */
+const FORGED = { type: 'baseline-tampered', data: { file: 'valid', permissions: {} } };
+
+test('watch records a baseline file it did not write: its rules if it is a valid baseline, or why it is not', async (t) => {
+  const { home, project, baselineFile } = await initProject(t);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+  await forgeBaseline(baselineFile);
+  await watch.waitFor(/tampered with on disk/);
+
+  // The rules edited without a new hash, then the file deleted. The alert is already up, so only the log shows these.
+  const edited = { ...JSON.parse(await readFile(baselineFile, 'utf8')), permissions: { allow: [MARKER] } };
+  await writeFile(baselineFile, JSON.stringify(edited));
+  await waitForEntries(home, project, 6);
+  await rm(baselineFile);
+  await waitForEntries(home, project, 7);
+
+  assert.deepEqual(await quitWatch(watch, home, project), [
+    { type: 'watch-started', data: { permissions: BASELINE_PERMISSIONS } },
+    STARTUP_CHECK,
+    FORGED,
+    { type: 'baseline-tampered', data: { file: 'invalid', permissions: null } },
+    { type: 'baseline-tampered', data: { file: 'missing', permissions: null } },
+    { type: 'watch-stopped', data: { by: 'q' } },
+  ]);
+  assert.ok(!(await readFile(await historyFileOf(home, project), 'utf8')).includes(MARKER));
+});
+
+test('watch records a baseline file once, however often it is rewritten, and again if it matched in between', async (t) => {
+  const { home, project, settingsFile, baselineFile } = await initProject(t);
+  const original = await readFile(baselineFile, 'utf8');
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+  await forgeBaseline(baselineFile);
+  await watch.waitFor(/tampered with on disk/);
+
+  // The same forgery written again, then the baseline put back, then the forgery once more.
+  // Each pause lets watch check the file before the next write. The alert stays up throughout.
+  const forged = await readFile(baselineFile, 'utf8');
+  await writeFile(baselineFile, forged);
+  await delay(300);
+  await writeFile(baselineFile, original);
+  await delay(300);
+  await writeFile(baselineFile, forged);
+  await delay(300);
+  // A change that shows on screen, so the log is complete once it does.
+  await writeFile(settingsFile, NO_RULES);
+  await watch.waitFor(/Policy Drift Detected/);
+
+  assert.deepEqual(await quitWatch(watch, home, project), [
+    { type: 'watch-started', data: { permissions: BASELINE_PERMISSIONS } },
+    STARTUP_CHECK,
+    FORGED,
+    FORGED,
+    { type: 'settings-checked', data: { result: 'drift', permissions: {} } },
+    { type: 'watch-stopped', data: { by: 'q' } },
+  ]);
+});
+
+const TAMPER_NOT_RECORDED =
+  "policywatch: A change to the baseline file was noticed, but it couldn't be recorded in the history log: ";
+
+test('watch says when a baseline file change could not be recorded, tries it only once, and exits 1', async (t) => {
+  const { home, project, baselineFile } = await initProject(t);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+  await blockHistory(home);
+
+  await forgeBaseline(baselineFile);
+  await watch.waitFor(
+    /policywatch: A change to the baseline file was noticed, but it couldn't be recorded in the history log: Could not write .*\.jsonl/,
+  );
+  await watch.waitFor(/tampered with on disk/);
+  // The same forgery again, so this check repeats the one that failed: it isn't tried again.
+  await writeFile(baselineFile, await readFile(baselineFile, 'utf8'));
+  await delay(300);
+
+  await unblockHistory(home);
+  await quitWatch(watch, home, project, 1);
+  assert.equal(watch.output().split(TAMPER_NOT_RECORDED).length - 1, 1);
+});
+
+test('a baseline file change while l waits for y is recorded, and y loads what l showed, still flagged', async (t) => {
+  const { home, project, baselineFile } = await initProject(t);
+  const watch = startWatch(t, project, home);
+  await watch.waitFor(/Settings match the baseline/);
+  await forgeBaseline(baselineFile);
+  await watch.waitFor(/Press \[l\] to review and load/);
+
+  watch.press('l');
+  await watch.waitFor(/would make these changes/);
+  const allow = { allow: ['Bash(*)'] };
+  const later = { ...JSON.parse(await readFile(baselineFile, 'utf8')), permissions: allow, hash: hashPermissions(allow) };
+  await writeFile(baselineFile, JSON.stringify(later));
+  await waitForEntries(home, project, 6);
+  watch.press('y');
+  await watch.waitFor(/Loaded the new baseline\.[\s\S]*tampered with on disk/);
+
+  assert.deepEqual(await quitWatch(watch, home, project), [
+    { type: 'watch-started', data: { permissions: BASELINE_PERMISSIONS } },
+    STARTUP_CHECK,
+    FORGED,
+    { type: 'baseline-tampered', data: { file: 'valid', permissions: allow } },
+    { type: 'baseline-loaded', data: { permissions: {} } },
+    { type: 'watch-stopped', data: { by: 'q' } },
+  ]);
 });
 
 test('r in watch still restores when the history log cannot be written, says so, and watch exits 1', async (t) => {

@@ -138,12 +138,18 @@ was you, run `policywatch accept`. A false alarm is cheaper than a missed one.
 - `init`, `accept` and `revert` also add an entry to the project's history log,
   `~/.policywatch/history/<SHA-256 of the project path>.jsonl`, readable only by you. Each entry is
   one line of JSON holding a full copy of the permissions at that moment. A `revert` entry also
-  holds the `permissions` block it replaced. Actions taken inside `watch` aren't recorded yet.
+  holds the `permissions` block it replaced.
+- `watch` adds entries as well: when it starts and stops, for `r`, `a` and `l` then `y`, and the
+  permissions it finds each time it checks the settings file, unless nothing changed since the last
+  check. That includes changes that raise no alert, such as a removed `allow` rule. When the
+  baseline file changes under it, `watch` records each new version: the permissions in it if it is
+  still a valid baseline, or that it was deleted or no longer passes its checks.
 - Each entry includes the SHA-256 hash of the entry before it, so editing, reordering or removing
   entries in the middle of the log breaks the chain. Entries are only ever appended, one writer at a
   time. If the last line is damaged, say by a crash, it is kept and a new chain starts after it,
   noting which line was damaged.
 - If the log can't be written, the action still happens, but the command prints an error and exits 1.
+  `watch` keeps watching, and exits 1 when you stop it.
 - Baselines and settings are written to a temporary file that is then renamed into place, so
   nothing ever reads a half-written file.
 - Rule text in alerts is escaped, so a crafted rule can't use terminal escape codes to clear the
@@ -173,7 +179,7 @@ history logs and lock files in `~/.policywatch/`. To notice the `.claude` folder
 recreated, it also watches your project folder's top-level entries for changes, but it never opens
 them.
 
-The history log keeps every set of permissions policywatch saves or restores, with no expiry. Nothing
+The history log keeps every set of permissions policywatch saves, restores or finds, with no expiry. Nothing
 else from your settings file, such as `env`, is ever written to it. But permission rules can hold
 secrets themselves: when you let Claude Code always allow a command, the `allow` rule it saves can
 contain the command itself, including any token typed into it. The log then keeps that token too. To

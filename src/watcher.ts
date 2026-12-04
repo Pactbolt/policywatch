@@ -117,6 +117,19 @@ export function settingsChecked(result: CheckResult): HistoryEvent {
   return { type: 'settings-checked', data: { result: result.kind, permissions: permissions ?? null } };
 }
 
+/** What the baseline file on disk holds: a baseline that passes its checks, or none. */
+type BaselineFile = { kind: 'valid'; baseline: Baseline } | { kind: 'missing' } | { kind: 'invalid' };
+
+/**
+ * The event for a baseline file that watch didn't write and that no longer
+ * holds its baseline: the permissions in it, if it passes its checks. Why it
+ * doesn't is left out, since a parse error can quote the file's text.
+ */
+function baselineTampered(file: BaselineFile): HistoryEvent {
+  const permissions = file.kind === 'valid' ? file.baseline.permissions : null;
+  return { type: 'baseline-tampered', data: { file: file.kind, permissions } };
+}
+
 /**
  * Compares the settings file with the baseline. A deleted file counts as an
  * empty one, so its deny and ask rules show as removed. A file that can't be
@@ -152,9 +165,9 @@ export async function checkSettings(baseline: Baseline, settingsFile: string): P
  *
  * Records in the history log when it starts, with the baseline it loaded;
  * the permissions each check finds, unless they and the result are the same as
- * the last check's; and when it stops, by key or signal. If an entry can't be
- * recorded it says so and keeps watching, then exits 1, so the gap in the log
- * isn't missed.
+ * the last check's; each new state of a baseline file it didn't write; and
+ * when it stops, by key or signal. If an entry can't be recorded it says so
+ * and keeps watching, then exits 1, so the gap in the log isn't missed.
  */
 export async function watchProject(projectDir: string, stateDir: string): Promise<FSWatcher> {
   let baseline = await readBaseline(projectDir, stateDir);
@@ -175,22 +188,37 @@ export async function watchProject(projectDir: string, stateDir: string): Promis
     return recorded;
   }
 
-  /** The data of the last settings check watch tried to record, in canonical form. */
-  let lastCheck: string | undefined;
+  /** The data of the last entry of each type watch tried to record with `recordNew`, in canonical form. */
+  const lastTried = new Map<HistoryEvent['type'], string>();
 
   /**
-   * Records a settings check, unless it found the same as the last one: key
-   * order doesn't count. A check that couldn't be recorded isn't tried again
+   * Records an event, unless its data is the same as the last one of its type:
+   * key order doesn't count. One that couldn't be recorded isn't tried again
    * until something changes. Returns false if it couldn't be recorded.
    */
-  async function recordCheck(result: CheckResult): Promise<boolean> {
-    const event = settingsChecked(result);
+  async function recordNew(event: HistoryEvent, done: string): Promise<boolean> {
     const data = canonicalJson(event.data);
-    if (data === lastCheck) {
+    if (lastTried.get(event.type) === data) {
       return true;
     }
-    lastCheck = data;
-    return record(event, 'The settings were checked');
+    lastTried.set(event.type, data);
+    return record(event, done);
+  }
+
+  /**
+   * Checks the baseline file after it changed. If it no longer holds the
+   * baseline, that stays flagged until a or y, and each new state of the file is
+   * recorded. Once the file holds the baseline again, the same change is new.
+   * Returns false if it couldn't be recorded.
+   */
+  async function checkBaselineFile(): Promise<boolean> {
+    const file = await readBaselineFile(stateDir, baseline.projectDir);
+    if (holds(file, baseline)) {
+      lastTried.delete('baseline-tampered');
+      return true;
+    }
+    baselineChanged = true;
+    return recordNew(baselineTampered(file), 'A change to the baseline file was noticed');
   }
 
   /**
@@ -198,15 +226,14 @@ export async function watchProject(projectDir: string, stateDir: string): Promis
    * unless what is on it must stay: a key action's messages, or an error.
    */
   async function report(keepScreen = false): Promise<void> {
+    let fileRecorded = true;
     if (baselineFileEvent) {
       baselineFileEvent = false;
-      if (!(await holdsBaseline(stateDir, baseline))) {
-        baselineChanged = true;
-      }
+      fileRecorded = await checkBaselineFile();
     }
     const result = await checkSettings(baseline, settingsFile);
     // Recorded even when the screen stays the same, as for a removed allow rule.
-    const recorded = await recordCheck(result);
+    const checkRecorded = await recordNew(settingsChecked(result), 'The settings were checked');
     const alerts = [
       ...(baselineChanged ? [formatTamperAlert(baselineFile)] : []),
       ...(result.kind === 'ok' ? [] : [formatAlert(result)]),
@@ -221,7 +248,7 @@ export async function watchProject(projectDir: string, stateDir: string): Promis
     shown = text;
     // This replaces any load prompt on screen, so a y would no longer apply.
     pending = undefined;
-    if (alerts.length > 0 && !keepScreen && recorded) {
+    if (alerts.length > 0 && !keepScreen && fileRecorded && checkRecorded) {
       console.clear();
     }
     console.log(text);
@@ -264,7 +291,7 @@ export async function watchProject(projectDir: string, stateDir: string): Promis
     }
     baseline = candidate;
     // If the file changed again after l, it no longer holds what was loaded, so it stays flagged.
-    baselineChanged = !(await holdsBaseline(stateDir, baseline));
+    baselineChanged = !holds(await readBaselineFile(stateDir, baseline.projectDir), baseline);
     console.log(chalk.green('✔ Loaded the new baseline.'));
     await record(
       { type: 'baseline-loaded', data: { permissions: candidate.permissions } },
@@ -389,16 +416,24 @@ export async function watchProject(projectDir: string, stateDir: string): Promis
   return watcher;
 }
 
-/** Whether the baseline file on disk still holds `baseline`. */
-async function holdsBaseline(stateDir: string, baseline: Baseline): Promise<boolean> {
+/** Reads a project's baseline file, saying why it holds no valid baseline instead of throwing. */
+async function readBaselineFile(stateDir: string, projectDir: string): Promise<BaselineFile> {
   try {
-    return (await readBaseline(baseline.projectDir, stateDir)).hash === baseline.hash;
+    return { kind: 'valid', baseline: await readBaseline(projectDir, stateDir) };
   } catch (error) {
-    if (error instanceof BaselineMissingError || error instanceof BaselineFileError) {
-      return false;
+    if (error instanceof BaselineMissingError) {
+      return { kind: 'missing' };
+    }
+    if (error instanceof BaselineFileError) {
+      return { kind: 'invalid' };
     }
     throw error;
   }
+}
+
+/** Whether the baseline file holds `baseline`. */
+function holds(file: BaselineFile, baseline: Baseline): boolean {
+  return file.kind === 'valid' && file.baseline.hash === baseline.hash;
 }
 
 /** Calls `onKey` with each key typed on stdin. Returns a function that stops listening. */
