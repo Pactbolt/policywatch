@@ -463,6 +463,11 @@ async function blockHistory(home: string): Promise<void> {
 
 const NOT_RECORDED =
   /^policywatch: The baseline was saved, but it couldn't be recorded in the history log: Could not write .*\.jsonl/;
+const RESTORE_NOT_RECORDED =
+  /^policywatch: The permissions were restored, but it couldn't be recorded in the history log: Could not write .*\.jsonl/;
+/** Stands in for a secret in the settings file. It must never reach the history log. */
+const MARKER = 'not-a-real-token';
+const BASELINE_PERMISSIONS = JSON.parse(SETTINGS).permissions as unknown;
 
 test('init starts the history log with the baseline it saved, every rule included', async (t) => {
   const { home, project } = await newProject(t, JSON.stringify(EVERY_KIND));
@@ -578,4 +583,85 @@ test('accept still saves the baseline when the history log cannot be written, th
   assert.doesNotMatch(accept.stderr, /\n\s+at /);
   const saved = JSON.parse(await readFile(baselineFile, 'utf8')) as { permissions: unknown };
   assert.deepEqual(saved.permissions, JSON.parse(STRICTER).permissions);
+});
+
+test('revert records the rules it restored and the block it replaced, and nothing else from the file', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  await writeFile(settingsFile, JSON.stringify({ permissions: { allow: ['Bash(*)'] }, env: { EXAMPLE: MARKER } }));
+
+  const revert = runCli(['revert'], { cwd: project, home });
+  assert.equal(revert.status, 0, revert.stderr);
+  const { entries, problems } = await historyOf(home, project);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(
+    entries.map(({ type }) => type),
+    ['history-started', 'baseline-saved', 'settings-restored'],
+  );
+  assert.deepEqual(entries[2]?.data, {
+    via: 'revert',
+    permissions: BASELINE_PERMISSIONS,
+    replaced: { allow: ['Bash(*)'] },
+    corrupted: false,
+  });
+  assert.ok(!(await readFile(await historyFileOf(home, project), 'utf8')).includes(MARKER));
+});
+
+test('revert of a deleted settings file records that it replaced nothing', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  await rm(settingsFile);
+
+  const revert = runCli(['revert'], { cwd: project, home });
+  assert.equal(revert.status, 0, revert.stderr);
+  const { entries } = await historyOf(home, project);
+  assert.deepEqual(entries.at(-1)?.data, {
+    via: 'revert',
+    permissions: BASELINE_PERMISSIONS,
+    replaced: null,
+    corrupted: false,
+  });
+});
+
+test('revert of a corrupted settings file records that it was corrupted, but none of its text', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  await writeFile(settingsFile, MARKER);
+
+  const revert = runCli(['revert'], { cwd: project, home });
+  assert.equal(revert.status, 0, revert.stderr);
+  assert.match(revert.stderr, new RegExp(MARKER), 'the warning on screen should quote the parse error');
+  const { entries } = await historyOf(home, project);
+  assert.deepEqual(entries.at(-1)?.data, {
+    via: 'revert',
+    permissions: BASELINE_PERMISSIONS,
+    replaced: null,
+    corrupted: true,
+  });
+  assert.ok(!(await readFile(await historyFileOf(home, project), 'utf8')).includes(MARKER));
+});
+
+test('revert without a valid baseline records nothing', async (t) => {
+  const { home, project, baselineFile } = await initProject(t);
+  const file = await historyFileOf(home, project);
+  const before = await readFile(file, 'utf8');
+  const saved = JSON.parse(await readFile(baselineFile, 'utf8')) as Record<string, unknown>;
+  await writeFile(baselineFile, JSON.stringify({ ...saved, permissions: {} }));
+
+  assert.equal(runCli(['revert'], { cwd: project, home }).status, 1, 'revert from a damaged baseline');
+  assert.equal(await readFile(file, 'utf8'), before);
+
+  const fresh = await newProject(t, SETTINGS);
+  assert.equal(runCli(['revert'], { cwd: fresh.project, home: fresh.home }).status, 1, 'revert with no baseline');
+  assert.deepEqual(await readdir(fresh.home), []);
+});
+
+test('revert still restores the settings when the history log cannot be written, then says so and exits 1', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  await blockHistory(home);
+  await writeFile(settingsFile, NO_RULES);
+
+  const revert = runCli(['revert'], { cwd: project, home });
+  assert.equal(revert.status, 1);
+  assert.match(revert.stdout, /Restored the baseline permissions in /);
+  assert.match(revert.stderr, RESTORE_NOT_RECORDED);
+  assert.doesNotMatch(revert.stderr, /\n\s+at /);
+  assert.deepEqual(JSON.parse(await readFile(settingsFile, 'utf8')), JSON.parse(SETTINGS));
 });

@@ -7,7 +7,8 @@ import {
   defaultStateDir,
   initBaseline,
   PolicywatchError,
-  revertSettings,
+  readBaseline,
+  restoreSettings,
 } from './baseline.js';
 import { appendEvent, type HistoryEvent } from './history.js';
 import type { Permissions } from './types.js';
@@ -91,11 +92,24 @@ program
   .command('revert')
   .description("Restore this project's permissions from its baseline, keeping its other settings")
   .action(async () => {
-    const { settingsFile, corruption } = await revertSettings(process.cwd(), defaultStateDir());
+    const baseline = await readBaseline(process.cwd(), defaultStateDir());
+    const { settingsFile, corruption, replaced } = await restoreSettings(baseline);
     if (corruption !== undefined) {
       console.error(formatCorruptionWarning(settingsFile, corruption));
     }
     console.log(chalk.green(`✔ Restored the baseline permissions in ${settingsFile}.`));
+    // Only the permissions block is kept: the rest of the file, or a parse error
+    // quoting it, could hold secrets such as API keys in `env`.
+    const event: HistoryEvent = {
+      type: 'settings-restored',
+      data: {
+        via: 'revert',
+        permissions: baseline.permissions,
+        replaced: replaced ?? null,
+        corrupted: corruption !== undefined,
+      },
+    };
+    await record(baseline.projectDir, event, 'The permissions were restored');
   });
 
 program

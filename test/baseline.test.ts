@@ -234,6 +234,41 @@ test('revert keeps the other settings when only the permissions block is malform
   assert.deepEqual(await readSettingsJson(dir), settings);
 });
 
+test('revert reports the permissions block it replaced, exactly as found', async (t) => {
+  const { dir, stateDir } = await projectWithBaseline(t);
+  const drifted = { allow: ['Bash(*)'], defaultMode: 'bypassPermissions' };
+  await writeFile(settingsPath(dir), JSON.stringify({ ...settings, permissions: drifted }));
+
+  const { replaced } = await revertSettings(dir, stateDir);
+  assert.deepEqual(replaced, drifted);
+});
+
+test('revert reports a malformed permissions block exactly as found', async (t) => {
+  const { dir, stateDir } = await projectWithBaseline(t);
+  await writeFile(settingsPath(dir), JSON.stringify({ ...settings, permissions: { deny: 'none' } }));
+
+  const { replaced } = await revertSettings(dir, stateDir);
+  assert.deepEqual(replaced, { deny: 'none' });
+});
+
+/** Settings files that hold no permissions block for revert to replace. */
+const NOTHING_TO_REPLACE: [label: string, prepare: (dir: string) => Promise<void>][] = [
+  ['the file is missing', (dir) => rm(settingsPath(dir))],
+  ['the file has no permissions key', (dir) => writeFile(settingsPath(dir), '{"model":"default"}')],
+  ['the file is not valid JSON', (dir) => writeFile(settingsPath(dir), '{"permissions":')],
+  ['the file is JSON but not an object', (dir) => writeFile(settingsPath(dir), '["Read(./.env)"]')],
+];
+
+for (const [label, prepare] of NOTHING_TO_REPLACE) {
+  test(`revert reports nothing replaced when ${label}`, async (t) => {
+    const { dir, stateDir } = await projectWithBaseline(t);
+    await prepare(dir);
+
+    const { replaced } = await revertSettings(dir, stateDir);
+    assert.equal(replaced, undefined);
+  });
+}
+
 test('revert refuses to restore from a baseline that fails its hash check', async (t) => {
   const { dir, stateDir, file } = await projectWithBaseline(t);
   const saved = JSON.parse(await readFile(file, 'utf8'));

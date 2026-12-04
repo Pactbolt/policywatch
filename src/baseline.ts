@@ -135,6 +135,11 @@ export interface RevertResult {
   settingsFile: string;
   /** Why the old file couldn't be kept, when it was replaced whole. */
   corruption: string | undefined;
+  /**
+   * The `permissions` value the file held before, exactly as found, even if
+   * malformed. Undefined if the file was missing, had none, or wasn't a JSON object.
+   */
+  replaced: unknown;
 }
 
 /**
@@ -156,7 +161,7 @@ export async function restoreSettings(baseline: Baseline): Promise<RevertResult>
   const { settings, corruption } = await readSettingsObject(settingsFile);
   const restored = { ...settings, permissions: baseline.permissions };
   await writeFileAtomic(settingsFile, `${JSON.stringify(restored, null, 2)}\n`);
-  return { settingsFile, corruption };
+  return { settingsFile, corruption, replaced: settings.permissions };
 }
 
 /** Saves `permissions` as the project's baseline, replacing any baseline file already there. */
