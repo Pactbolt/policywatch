@@ -8,7 +8,13 @@ export type GitExposure =
   | 'no repository'
   /** Committed or staged, so a push sends it. */
   | 'tracked'
-  | 'ignored'
+  /** By a .gitignore the repository tracks, so every copy of it ignores the file. */
+  | 'ignored by the repository'
+  /**
+   * Only by .git/info/exclude, the user's own ignore file or an untracked
+   * .gitignore, so another copy of the repository, or another machine, may not.
+   */
+  | 'ignored on this machine only'
   /** `git add .` would pick it up. */
   | 'not ignored';
 
@@ -31,8 +37,14 @@ export async function gitExposure(file: string, env: NodeJS.ProcessEnv = process
   }
   const checked = succeeded(await runGit(cwd, env, ['check-ignore', '--stdin', '-z', '-v'], `${name}\0`), 'check-ignore', [0, 1]);
   // git names the last pattern that matched, even one starting with !, which takes the file back out.
-  const [, , pattern = ''] = checked.stdout.split('\0');
-  return pattern === '' || pattern.startsWith('!') ? 'not ignored' : 'ignored';
+  const [source = '', , pattern = ''] = checked.stdout.split('\0');
+  if (pattern === '' || pattern.startsWith('!')) {
+    return 'not ignored';
+  }
+  // git names a .gitignore from the top of the repository. Whatever the ignore file, it is in
+  // every copy of the repository only if the repository tracks it.
+  const sourceListed = await runGit(cwd, env, ['ls-files', '-z', '--', `:(top,literal)${source}`]);
+  return succeeded(sourceListed, 'ls-files').stdout !== '' ? 'ignored by the repository' : 'ignored on this machine only';
 }
 
 interface GitResult {

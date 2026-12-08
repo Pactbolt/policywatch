@@ -77,11 +77,48 @@ test('a tracked file is tracked, even when a .gitignore lists it', async (t) => 
   assert.equal(await gitExposure(file, env), 'tracked');
 });
 
-test('a file a .gitignore lists is ignored', async (t) => {
-  const { repo, file, env } = await repoWithSettings(t);
+test('a file a tracked .gitignore lists is ignored by the repository', async (t) => {
+  const { repo, file, env, git } = await repoWithSettings(t);
   await writeFile(path.join(repo, '.gitignore'), 'project/.claude/settings.local.json\n');
-  assert.equal(await gitExposure(file, env), 'ignored');
+  git('add', '.gitignore');
+  assert.equal(await gitExposure(file, env), 'ignored by the repository');
 });
+
+test("a tracked .gitignore in the project's own folder counts too", async (t) => {
+  // git names this one from the top of the repository, as project/.gitignore.
+  const { repo, file, env, git } = await repoWithSettings(t);
+  await writeFile(path.join(repo, 'project', '.gitignore'), '.claude/settings.local.json\n');
+  git('add', 'project/.gitignore');
+  assert.equal(await gitExposure(file, env), 'ignored by the repository');
+});
+
+const MACHINE_ONLY: [what: string, ignore: (repo: string, home: string) => Promise<void>][] = [
+  ['a .gitignore the repository does not track', (repo) => writeFile(path.join(repo, '.gitignore'), 'settings.local.json\n')],
+  ["the repository's .git/info/exclude", (repo) => writeFile(path.join(repo, '.git', 'info', 'exclude'), 'settings.local.json\n')],
+  [
+    'your global ignore file',
+    async (_repo, home) => {
+      await mkdir(path.join(home, '.config', 'git'), { recursive: true });
+      await writeFile(path.join(home, '.config', 'git', 'ignore'), '**/.claude/settings.local.json\n');
+    },
+  ],
+  [
+    'a ~/.gitignore set as core.excludesFile',
+    async (_repo, home) => {
+      await mkdir(home, { recursive: true });
+      await writeFile(path.join(home, '.gitignore'), 'settings.local.json\n');
+      await writeFile(path.join(home, 'gitconfig'), '[core]\n\texcludesFile = ~/.gitignore\n');
+    },
+  ],
+];
+
+for (const [what, ignore] of MACHINE_ONLY) {
+  test(`a file ignored only by ${what} is ignored on this machine only`, async (t) => {
+    const { repo, file, env } = await repoWithSettings(t);
+    await ignore(repo, env.HOME ?? '');
+    assert.equal(await gitExposure(file, env), 'ignored on this machine only');
+  });
+}
 
 test('a file a later ! pattern takes back out of the ignored files is not ignored', async (t) => {
   // git still names the matching pattern, the one that starts with !, so it isn't enough that one matched.
