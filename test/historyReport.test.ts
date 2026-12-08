@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { HistoryEntry } from '../src/history.js';
-import { formatHistory, formatHistoryProblems, historyProblems } from '../src/historyReport.js';
+import { formatHistory, formatHistoryJson, formatHistoryProblems, historyProblems } from '../src/historyReport.js';
 
 const PROJECT = '/projects/example';
 const HASH = 'a'.repeat(64);
@@ -353,4 +353,51 @@ test('the problems are shown under a warning, one to a line', () => {
       '- line 5 continues from an entry that is missing',
     ].join('\n'),
   );
+});
+
+test('the JSON of a sound log is the project, then every entry exactly as stored, then no problems, indented', () => {
+  assert.equal(
+    formatHistoryJson(PROJECT, { entries: SOUND, problems: [] }),
+    JSON.stringify({ project: PROJECT, entries: SOUND, problems: [] }, null, 2),
+  );
+});
+
+test('the JSON of a project with no history has no entries and no problems', () => {
+  assert.deepEqual(JSON.parse(formatHistoryJson(PROJECT, { entries: [], problems: [] })), {
+    project: PROJECT,
+    entries: [],
+    problems: [],
+  });
+});
+
+test('the JSON keeps entries whose details do not fit their type, and lists the same problems as the text', () => {
+  const entries = [...SOUND, entry(3, 'watch-stopped', { by: 'SIGKILL' })];
+  const check = { entries, problems: [{ line: 3, message: 'line 3 belongs to "/projects/\u{1b}[2K"' }] };
+  assert.deepEqual(JSON.parse(formatHistoryJson(PROJECT, check)), {
+    project: PROJECT,
+    entries,
+    problems: [
+      'line 3 belongs to "/projects/\\u001b[2K"',
+      `the "watch-stopped" entry numbered 3 has details that don't fit its type`,
+    ],
+  });
+});
+
+test('the JSON writes characters a terminal could act on as escapes, and reads back as the same values', () => {
+  // ESC, the one-character CSI, DEL, a zero-width space, a line separator, a
+  // right-to-left override, a byte order mark and a newline, one after a backslash.
+  const unsafe = '\u{1b}[2K \u{9b}2J \u{7f} \u{200b} \u{2028} \u{202e} \u{feff} \n \\\u{9b}';
+  const project = `/projects/${unsafe}`;
+  const entries = [
+    entry(0, 'history-started', { projectDir: project }),
+    entry(1, 'baseline-saved', { via: 'init', permissions: { allow: [`Bash(${unsafe})`] } }),
+  ];
+  const json = formatHistoryJson(project, { entries, problems: [] });
+  // A line break can only be layout: JSON writes the one inside a string as \n.
+  for (const line of json.split('\n')) {
+    assert.doesNotMatch(line, /[\u{0}-\u{1f}\u{7f}-\u{9f}\u{200b}-\u{200f}\u{2028}-\u{202e}\u{2066}-\u{2069}\u{feff}]/u);
+  }
+  // Not String.raw: TypeScript turns some of its \u escapes into the characters themselves.
+  assert.ok(json.includes('Bash(\\u001b[2K \\u009b2J \\u007f \\u200b \\u2028 \\u202e \\ufeff \\n \\\\\\u009b)'), json);
+  assert.deepEqual(JSON.parse(json), { project, entries, problems: [] });
 });

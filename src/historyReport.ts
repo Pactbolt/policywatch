@@ -117,6 +117,18 @@ export function formatHistoryProblems(problems: readonly string[]): string {
   ].join('\n');
 }
 
+/**
+ * A project's history as indented JSON, for scripts: the project, every entry
+ * exactly as the log stores it, and the problems from `historyProblems`.
+ * Characters a terminal could act on are written as `\uXXXX` escapes, so it is
+ * safe to print and still reads back as the same values.
+ */
+export function formatHistoryJson(project: string, check: HistoryCheck): string {
+  const json = JSON.stringify({ project, entries: check.entries, problems: historyProblems(check) }, null, 2);
+  // JSON already escapes line breaks inside strings, so the ones left are layout and must stay.
+  return json.split('\n').map(escapeForTerminal).join('\n');
+}
+
 /** `at` on `clock`, such as `2026-12-05 05:00:00 +05:30`. */
 function formatTime(clock: Intl.DateTimeFormat, at: string): string {
   const parts = clock.formatToParts(new Date(at));
