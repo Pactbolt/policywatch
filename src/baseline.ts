@@ -201,8 +201,9 @@ async function readSettingsObject(
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
-  } catch (error) {
-    return { settings: {}, corruption: `not valid JSON: ${messageOf(error)}` };
+  } catch {
+    // Not the parser's message: it can quote the text around the error, which may be a secret.
+    return { settings: {}, corruption: 'not valid JSON' };
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     return { settings: {}, corruption: 'valid JSON, but not an object' };
@@ -257,8 +258,10 @@ async function readJsonFile<T>(
   let json: unknown;
   try {
     json = JSON.parse(text);
-  } catch (error) {
-    throw new ErrorClass(`${file} is not valid JSON: ${messageOf(error)}`, { cause: error });
+  } catch {
+    // Neither the parser's message nor its error, which Node prints as the cause of an uncaught
+    // error: it can quote the text around the error, which may be a secret.
+    throw new ErrorClass(`${file} is not valid JSON`);
   }
   const result = schema.safeParse(json);
   if (!result.success) {

@@ -90,15 +90,16 @@ test('init without a settings file exits 1 with a message and no stack trace', a
   assert.doesNotMatch(result.stderr, /\n\s+at /);
 });
 
-test('error messages escape terminal control characters quoted from a file', async (t) => {
-  const project = await tempDir(t);
-  await mkdir(path.join(project, '.claude'));
-  await writeFile(path.join(project, '.claude', 'settings.local.json'), '{"permissions": \u{1b}[2J}');
+test("error messages escape terminal control characters in a file's path, and never quote the file", async (t) => {
+  const project = path.join(await tempDir(t), 'project-\u{1b}[2J');
+  await mkdir(path.join(project, '.claude'), { recursive: true });
+  await writeFile(path.join(project, '.claude', 'settings.local.json'), '{"permissions": not-a-real-token}');
 
   const result = runCli(['init'], { cwd: project, home: await tempDir(t) });
   assert.equal(result.status, 1);
   assert.ok(!result.stderr.includes('\u{1b}[2J'), 'the crafted clear-screen sequence was printed');
-  assert.match(result.stderr, /\\u001b\[2J/);
+  assert.match(result.stderr, /project-\\u001b\[2J/);
+  assert.ok(!result.stderr.includes('not-a-real'), "the file's text was quoted");
 });
 
 const SETTINGS = JSON.stringify({ permissions: { deny: ['Read(./.env)'] } });
@@ -396,7 +397,7 @@ test('revert warns when it has to replace a corrupted settings file', async (t) 
 
   const result = runCli(['revert'], { cwd: project, home });
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stderr, /was corrupted \(not valid JSON: .*\), so it was replaced/);
+  assert.match(result.stderr, /was corrupted \(not valid JSON\), so it was replaced/);
   assert.deepEqual(JSON.parse(await readFile(settingsFile, 'utf8')), JSON.parse(SETTINGS));
 });
 
@@ -641,7 +642,7 @@ test('revert of a corrupted settings file records that it was corrupted, but non
 
   const revert = runCli(['revert'], { cwd: project, home });
   assert.equal(revert.status, 0, revert.stderr);
-  assert.match(revert.stderr, new RegExp(MARKER), 'the warning on screen should quote the parse error');
+  assert.ok(!revert.stderr.includes(MARKER), 'the warning on screen quoted the file');
   const { entries } = await historyOf(home, project);
   assert.deepEqual(entries.at(-1)?.data, {
     via: 'revert',

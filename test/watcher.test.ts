@@ -1,6 +1,6 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
@@ -123,16 +123,19 @@ test('a deleted settings file is drift that removes every deny and ask rule', as
   );
 });
 
-test('an unreadable settings file is reported with its reason, escaped for the terminal', async (t) => {
-  const file = await settingsFile(t, '{"permissions": \u{1b}[2J}');
+test('an unreadable settings file is reported with its reason, escaped for the terminal, never quoting the file', async (t) => {
+  const folder = path.join(path.dirname(await settingsFile(t)), 'project-\u{1b}[2J');
+  await mkdir(folder);
+  const file = path.join(folder, 'settings.local.json');
+  await writeFile(file, '{"permissions": not-a-real-token}');
   const result = await checkSettings(baseline, file);
   assert.equal(result.kind, 'invalid-settings');
 
   const alert = formatAlert(result);
   assert.ok(!alert.includes('\u{1b}[2J'), 'the crafted clear-screen sequence reached the alert');
   assert.match(alert, /can't be read, so Claude Code may not be applying its rules:/);
-  assert.match(alert, /is not valid JSON/);
-  assert.match(alert, /\\u001b\[2J/);
+  assert.match(alert, /project-\\u001b\[2J\/settings\.local\.json is not valid JSON/);
+  assert.ok(!alert.includes('not-a-real'), "the file's text reached the alert");
 });
 
 test('a settings file without a permissions block has none to report, unlike one with an empty block', async (t) => {

@@ -128,6 +128,24 @@ for (const [label, contents, message] of invalidSettings) {
   });
 }
 
+// A fake secret in a file that isn't valid JSON. The parser's own message
+// quotes the text around the error, so it would print part of the secret.
+const SECRET = 'not-a-real-pass-1';
+const BROKEN_AROUND_SECRET = `{"permissions": {"allow": ["Bash(login password=${SECRET})"]}, "env": {"DB_PASSWORD": ${SECRET}}}`;
+
+test("the parser's own message for the broken file quotes part of its secret", () => {
+  assert.throws(() => JSON.parse(BROKEN_AROUND_SECRET), /not-a-real/);
+});
+
+test('init rejects a settings file that is not valid JSON without quoting it, even in its cause', async (t) => {
+  const dir = await project(t, BROKEN_AROUND_SECRET);
+  const error: unknown = await initBaseline(dir, await tempDir(t)).catch((reason: unknown) => reason);
+  assert.ok(error instanceof Error);
+  assert.equal(error.name, 'SettingsFileError');
+  assert.equal(error.message, `${settingsPath(await realpath(dir))} is not valid JSON`);
+  assert.equal(error.cause, undefined);
+});
+
 test('readBaseline returns what init saved', async (t) => {
   const dir = await project(t, JSON.stringify(settings));
   const stateDir = await tempDir(t);
@@ -187,6 +205,15 @@ async function projectWithBaseline(t: TestContext) {
   return { dir, stateDir, file };
 }
 
+test('readBaseline rejects a baseline that is not valid JSON without quoting it', async (t) => {
+  const { dir, stateDir, file } = await projectWithBaseline(t);
+  await writeFile(file, BROKEN_AROUND_SECRET);
+  await assert.rejects(readBaseline(dir, stateDir), {
+    name: 'BaselineFileError',
+    message: `${file} is not valid JSON`,
+  });
+});
+
 async function readSettingsJson(dir: string): Promise<unknown> {
   return JSON.parse(await readFile(settingsPath(dir), 'utf8'));
 }
@@ -210,7 +237,8 @@ test('revert recreates a deleted settings file and its folder', async (t) => {
 });
 
 const corruptSettings: [label: string, contents: string, reason: RegExp][] = [
-  ['not valid JSON', '{"permissions":', /^not valid JSON: /],
+  ['not valid JSON', '{"permissions":', /^not valid JSON$/],
+  ['not valid JSON around a secret', BROKEN_AROUND_SECRET, /^not valid JSON$/],
   ['JSON but not an object', '["Read(./.env)"]', /^valid JSON, but not an object$/],
 ];
 
