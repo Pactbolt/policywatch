@@ -13,6 +13,8 @@ import {
 } from './baseline.js';
 import { checkHistory, type HistoryEvent } from './history.js';
 import { formatHistory, formatHistoryJson, formatHistoryProblems, historyProblems } from './historyReport.js';
+import { scanSettings } from './scan.js';
+import { formatScan } from './scanReport.js';
 import type { Permissions } from './types.js';
 import {
   baselineSaved,
@@ -125,6 +127,18 @@ program
     const problems = historyProblems(check);
     if (problems.length > 0) {
       console.error(chalk.red(formatHistoryProblems(problems)));
+      process.exitCode = 1;
+    }
+  });
+
+program
+  .command('scan')
+  .description("Check this project's settings files for secrets in permission rules and env")
+  .action(async () => {
+    const scans = await scanSettings(await realpath(process.cwd()));
+    console.log(formatScan(scans));
+    // A possible secret, or a file that couldn't be checked, fails the command, so a script notices.
+    if (scans.some((scan) => scan.result === 'unchecked' || (scan.result === 'checked' && scan.findings.length > 0))) {
       process.exitCode = 1;
     }
   });

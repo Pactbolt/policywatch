@@ -155,6 +155,35 @@ and ask not to be asked again. policywatch can't tell that apart from a hook doi
 alerts. If it
 was you, run `policywatch accept`. A false alarm is cheaper than a missed one.
 
+## Secrets in your settings
+
+When you let Claude Code always allow a command, the `allow` rule it saves holds the whole command,
+including any password or token typed into it. A settings file can also hold API keys in `env`. To
+check a project's settings files for them:
+
+```bash
+policywatch scan
+```
+
+```
+✖ Possible secrets in /path/to/project/.claude/settings.local.json:
+- Rule 4 in 'allow': credential assignment
+- Entry "ANTHROPIC_API_KEY" in 'env': known token prefix, credential assignment
+✔ No secrets found in /path/to/project/.claude/settings.json
+```
+
+It checks every rule in `allow`, `deny` and `ask`, and every `env` entry, in the project's
+`.claude/settings.local.json` and `.claude/settings.json`. It looks for tokens with a known prefix
+(such as `ghp_` or `sk-`), passwords, tokens and keys set in a command or passed as a flag,
+`Bearer` and `Basic` credentials, URLs with a password, and long random strings. It names each one by where it
+is and what it looks like, never printing the secret itself, and exits 1 if it finds any, or if a
+file can't be checked. It only reads: it changes nothing and records nothing.
+
+It is a quick check, not a guarantee: it can miss a secret, and flag something that isn't one. If it
+finds a real secret, remove it from the file. If the file has ever left this machine (committed,
+pushed, shared or synced), treat the secret as leaked and rotate it. The history log may hold copies
+of the rule too: see [Privacy](#privacy).
+
 ## How it works
 
 - `init` and `accept` save the `permissions` block to
@@ -204,8 +233,9 @@ policywatch makes a quiet change loud. It does not make a determined attacker po
 policywatch runs 100% locally. It has zero network requests, zero telemetry, and never reads your
 source code. It only watches Claude's configuration files.
 
-To be precise: the only files it opens are `.claude/settings.local.json` and its own baselines,
-history logs and lock files in `~/.policywatch/`. To notice the `.claude` folder being deleted and
+To be precise: the only files it opens are `.claude/settings.local.json`, `.claude/settings.json`
+(read only by `policywatch scan`), and its own baselines, history logs and lock files in
+`~/.policywatch/`. To notice the `.claude` folder being deleted and
 recreated, it also watches your project folder's top-level entries for changes, but it never opens
 them.
 

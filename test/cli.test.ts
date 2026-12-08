@@ -1443,3 +1443,59 @@ test('history --json writes characters a terminal could act on in a rule as esca
   assert.ok(history.stdout.includes('"Bash(echo \\u009b2J)"'), history.stdout);
   assert.deepEqual(JSON.parse(history.stdout).entries, await storedEntries(home, project));
 });
+
+/** A project whose `.claude` folder holds `files`, and the paths the scan prints for its two settings files. */
+async function scanProject(t: TestContext, files: Record<string, string>) {
+  const project = await tempDir(t);
+  await mkdir(path.join(project, '.claude'));
+  for (const [name, contents] of Object.entries(files)) {
+    await writeFile(path.join(project, '.claude', name), contents);
+  }
+  const claude = path.join(await realpath(project), '.claude');
+  return { project, local: path.join(claude, 'settings.local.json'), shared: path.join(claude, 'settings.json') };
+}
+
+test('--help lists scan', () => {
+  assert.match(runCli(['--help']).stdout, /^ {2}scan +Check this project's settings files for secrets/m);
+});
+
+test('scan lists the secrets in both settings files by place, never the secrets, records nothing, and exits 1', async (t) => {
+  const home = await tempDir(t);
+  const { project, local, shared } = await scanProject(t, {
+    'settings.local.json': JSON.stringify({ permissions: { allow: ['Bash(npm test)', 'Bash(login password=not-a-real-pass-1)'] } }),
+    'settings.json': JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: 'not-a-real-token-1' } }),
+  });
+  const scan = runCli(['scan'], { cwd: project, home });
+  assert.equal(scan.status, 1);
+  assert.equal(
+    scan.stdout,
+    [
+      `✖ Possible secrets in ${local}:`,
+      "- Rule 2 in 'allow': credential assignment",
+      `✖ Possible secrets in ${shared}:`,
+      `- Entry "ANTHROPIC_AUTH_TOKEN" in 'env': credential assignment`,
+      '',
+    ].join('\n'),
+  );
+  assert.equal(scan.stderr, '');
+  assert.ok(!scan.stdout.includes('not-a-real'));
+  assert.deepEqual(await readdir(home), []);
+});
+
+test('scan of settings with no secrets says so, names a missing file, and exits 0', async (t) => {
+  const { project, local, shared } = await scanProject(t, { 'settings.local.json': SETTINGS });
+  const scan = runCli(['scan'], { cwd: project, home: await tempDir(t) });
+  assert.equal(scan.status, 0, scan.stderr);
+  assert.equal(scan.stdout, `✔ No secrets found in ${local}\nNo file at ${shared}\n`);
+});
+
+test('scan exits 1 when a file cannot be checked, without quoting it', async (t) => {
+  const { project, local, shared } = await scanProject(t, {
+    'settings.local.json': '{"env": {"DB_PASSWORD": not-a-real-pass-1}}',
+    'settings.json': SETTINGS,
+  });
+  const scan = runCli(['scan'], { cwd: project, home: await tempDir(t) });
+  assert.equal(scan.status, 1);
+  assert.equal(scan.stdout, `⚠ Could not check ${local}: not valid JSON\n✔ No secrets found in ${shared}\n`);
+  assert.equal(scan.stderr, '');
+});
