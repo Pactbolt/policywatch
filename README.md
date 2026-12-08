@@ -133,6 +133,10 @@ entry that records the settings file's permissions, it lists what changed in the
 one, tightening included, so you can see when a rule appeared or went. If the log has been damaged
 or edited, it shows the entries it can still read, then lists the problems in red and exits 1.
 
+For scripts, `policywatch history --json` prints the same history as JSON: the project path, every
+entry exactly as the log stores it (times in UTC), and the list of problems. Any problems are still
+listed in red on stderr, and it still exits 1, so piping the JSON into another tool can't hide them.
+
 ### What counts as drift
 
 | Change | Alert? |

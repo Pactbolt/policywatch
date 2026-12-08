@@ -12,7 +12,7 @@ import {
   restoreSettings,
 } from './baseline.js';
 import { checkHistory, type HistoryEvent } from './history.js';
-import { formatHistory, formatHistoryProblems, historyProblems } from './historyReport.js';
+import { formatHistory, formatHistoryJson, formatHistoryProblems, historyProblems } from './historyReport.js';
 import type { Permissions } from './types.js';
 import {
   baselineSaved,
@@ -115,11 +115,13 @@ program
 program
   .command('history')
   .description("Show this project's permission history: what happened, when, and what changed")
-  .action(async () => {
+  .option('--json', 'Print the history as JSON, with every entry exactly as the log stores it')
+  .action(async (options: { json?: boolean }) => {
     const project = await realpath(process.cwd());
     const check = await checkHistory(defaultStateDir(), project);
-    console.log(formatHistory(project, check.entries));
-    // A gap or an edit in the log must not pass unnoticed, so it fails the command.
+    console.log(options.json === true ? formatHistoryJson(project, check) : formatHistory(project, check.entries));
+    // A gap or an edit in the log must not pass unnoticed, so it fails the command,
+    // and is shown on stderr even with --json, where a script reading stdout could drop it.
     const problems = historyProblems(check);
     if (problems.length > 0) {
       console.error(chalk.red(formatHistoryProblems(problems)));

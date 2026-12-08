@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
 import { hashPermissions } from '../src/baseline.js';
 import { checkHistory, hashEntry, historyPath, type HistoryEntry } from '../src/history.js';
 
@@ -1245,7 +1246,7 @@ for (const [key, notRecorded] of UNCHANGING_ACTIONS) {
 const HISTORY_TIME = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{2}:\d{2} {2}/gm;
 
 test('--help lists history', () => {
-  assert.match(runCli(['--help']).stdout, /^ {2}history +Show this project's permission history/m);
+  assert.match(runCli(['--help']).stdout, /^ {2}history \[options\] +Show this project's permission history/m);
 });
 
 test('history lists what happened to the project, oldest first, with what changed in its rules', async (t) => {
@@ -1361,4 +1362,84 @@ test('history exits 1 with a message when the log cannot be read', async (t) => 
   const history = runCli(['history'], { cwd: project, home });
   assert.equal(history.status, 1);
   assert.match(history.stderr, /^policywatch: Could not read .*\.jsonl: /);
+});
+
+/** Every line of the project's history log, read as JSON, exactly as stored. */
+async function storedEntries(home: string, project: string): Promise<unknown[]> {
+  const text = await readFile(await historyFileOf(home, project), 'utf8');
+  return text.split('\n').filter((line) => line !== '').map((line): unknown => JSON.parse(line));
+}
+
+test('history --help lists --json', () => {
+  assert.match(runCli(['history', '--help']).stdout, /^ {2}--json +Print the history as JSON/m);
+});
+
+test('history --json prints the project and every entry exactly as the log stores it, with no problems', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  await writeFile(settingsFile, NO_RULES);
+  assert.equal(runCli(['revert'], { cwd: project, home }).status, 0);
+
+  const history = runCli(['history', '--json'], { cwd: project, home });
+  assert.equal(history.status, 0, history.stderr);
+  assert.equal(history.stderr, '');
+  const entries = await storedEntries(home, project);
+  assert.equal(entries.length, 3);
+  assert.deepEqual(JSON.parse(history.stdout), { project: await realpath(project), entries, problems: [] });
+});
+
+test('history --json in a folder with no history prints empty lists, and creates nothing', async (t) => {
+  const home = await tempDir(t);
+  const folder = await tempDir(t);
+  const history = runCli(['history', '--json'], { cwd: folder, home });
+  assert.equal(history.status, 0, history.stderr);
+  assert.deepEqual(JSON.parse(history.stdout), { project: await realpath(folder), entries: [], problems: [] });
+  assert.deepEqual(await readdir(home), []);
+});
+
+test('history --json of a damaged log holds the entries it can read and the problems, also listed in red on stderr, and exits 1', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  await writeFile(settingsFile, NO_RULES);
+  assert.equal(runCli(['accept'], { cwd: project, home }).status, 0);
+  // Line 2, init's entry, edited without a new hash.
+  const file = await historyFileOf(home, project);
+  await writeFile(file, (await readFile(file, 'utf8')).replace('"via":"init"', '"via":"accept"'));
+  const [started, , accepted] = await storedEntries(home, project);
+
+  const history = runCli(['history', '--json'], { cwd: project, home, env: { FORCE_COLOR: '1' } });
+  assert.equal(history.status, 1);
+  const problems = [
+    "line 2 doesn't match its hash",
+    'line 3 follows the damaged line 2 without a restart, so line 2 was changed after line 3 was written',
+  ];
+  assert.deepEqual(JSON.parse(history.stdout), { project: await realpath(project), entries: [started, accepted], problems });
+  assert.ok(history.stderr.startsWith('\u{1b}[31m⚠ The history log has problems'), history.stderr);
+  assert.equal(
+    stripVTControlCharacters(history.stderr),
+    ['⚠ The history log has problems, so this history may be incomplete or altered:', ...problems.map((p) => `- ${p}`), ''].join('\n'),
+  );
+});
+
+test('history --json exits 1 with a message, and prints nothing, when the log cannot be read', async (t) => {
+  const { home, project } = await initProject(t);
+  const file = await historyFileOf(home, project);
+  await rm(file);
+  await mkdir(file);
+  const history = runCli(['history', '--json'], { cwd: project, home });
+  assert.equal(history.status, 1);
+  assert.equal(history.stdout, '');
+  assert.match(history.stderr, /^policywatch: Could not read .*\.jsonl: /);
+});
+
+test('history --json writes characters a terminal could act on in a rule as escapes, and reads back as the rule', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  // The one-character form of the escape that starts terminal commands, here one that clears the screen.
+  const rule = 'Bash(echo \u{9b}2J)';
+  await writeFile(settingsFile, JSON.stringify({ permissions: { allow: [rule] } }));
+  assert.equal(runCli(['accept'], { cwd: project, home }).status, 0);
+
+  const history = runCli(['history', '--json'], { cwd: project, home });
+  assert.equal(history.status, 0, history.stderr);
+  assert.ok(!history.stdout.includes('\u{9b}'), 'the raw escape character was printed');
+  assert.ok(history.stdout.includes('"Bash(echo \\u009b2J)"'), history.stdout);
+  assert.deepEqual(JSON.parse(history.stdout).entries, await storedEntries(home, project));
 });
