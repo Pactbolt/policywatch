@@ -14,7 +14,7 @@ import {
 import { checkHistory, type HistoryEvent } from './history.js';
 import { formatHistory, formatHistoryJson, formatHistoryProblems, historyProblems } from './historyReport.js';
 import { scanSettings } from './scan.js';
-import { formatScan } from './scanReport.js';
+import { formatScan, scanFailed } from './scanReport.js';
 import type { Permissions } from './types.js';
 import {
   baselineSaved,
@@ -137,8 +137,7 @@ program
   .action(async () => {
     const scans = await scanSettings(await realpath(process.cwd()));
     console.log(formatScan(scans));
-    // A possible secret, or a file that couldn't be checked, fails the command, so a script notices.
-    if (scans.some((scan) => scan.result === 'unchecked' || (scan.result === 'checked' && scan.findings.length > 0))) {
+    if (scanFailed(scans)) {
       process.exitCode = 1;
     }
   });
