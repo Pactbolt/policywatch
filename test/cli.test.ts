@@ -1,6 +1,6 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
@@ -1498,5 +1498,51 @@ test('scan exits 1 when a file cannot be checked, without quoting it', async (t)
   const scan = runCli(['scan'], { cwd: project, home: await tempDir(t) });
   assert.equal(scan.status, 1);
   assert.equal(scan.stdout, `⚠ Could not check ${local}: not valid JSON\n✔ No secrets found in ${shared}\n`);
+  assert.equal(scan.stderr, '');
+});
+
+/** Git's environment for a test repository, without the user's or the system's git config and ignore files. */
+function isolatedGit(home: string): NodeJS.ProcessEnv {
+  return { GIT_CONFIG_GLOBAL: path.join(home, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1', XDG_CONFIG_HOME: path.join(home, '.config') };
+}
+
+test("scan says under a tracked local file that a push sends it, exits 1, and leaves git's index as it was", async (t) => {
+  const home = await tempDir(t);
+  const { project, local, shared } = await scanProject(t, {
+    'settings.local.json': JSON.stringify({ permissions: { allow: ['Bash(login password=not-a-real-pass-1)'] } }),
+    'settings.json': SETTINGS,
+  });
+  const env = isolatedGit(home);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: project, env: { ...cliEnv(home), ...env }, stdio: 'pipe' });
+  git('init', '-q');
+  git('add', '.claude/settings.local.json');
+  const index = await readFile(path.join(project, '.git', 'index'));
+  const scan = runCli(['scan'], { cwd: project, home, env });
+  assert.equal(scan.status, 1, scan.stderr);
+  assert.equal(
+    scan.stdout,
+    [
+      `✖ Possible secrets in ${local}:`,
+      "- Rule 1 in 'allow': credential assignment",
+      '  Tracked by git, so a push sends it. If it has been pushed, treat these secrets as leaked.',
+      // Not ignored, but meant to be shared and clean, so git's answer isn't worth a line.
+      `✔ No secrets found in ${shared}`,
+      '',
+    ].join('\n'),
+  );
+  assert.equal(scan.stderr, '');
+  assert.ok(!scan.stdout.includes('not-a-real'));
+  assert.deepEqual(await readFile(path.join(project, '.git', 'index')), index);
+  assert.deepEqual(await readdir(home), []);
+});
+
+test("scan exits 1 when it can't ask git about a file, and says why under it", async (t) => {
+  const { project, local, shared } = await scanProject(t, { 'settings.local.json': SETTINGS });
+  const scan = runCli(['scan'], { cwd: project, home: await tempDir(t), env: { PATH: '' } });
+  assert.equal(scan.status, 1, scan.stderr);
+  assert.equal(
+    scan.stdout,
+    `✔ No secrets found in ${local}\n  ⚠ Couldn't ask git: Could not run git: spawn git ENOENT\nNo file at ${shared}\n`,
+  );
   assert.equal(scan.stderr, '');
 });

@@ -169,6 +169,7 @@ policywatch scan
 ✖ Possible secrets in /path/to/project/.claude/settings.local.json:
 - Rule 4 in 'allow': credential assignment
 - Entry "ANTHROPIC_API_KEY" in 'env': known token prefix, credential assignment
+  Tracked by git, so a push sends it. If it has been pushed, treat these secrets as leaked.
 ✔ No secrets found in /path/to/project/.claude/settings.json
 ```
 
@@ -178,6 +179,13 @@ It checks every rule in `allow`, `deny` and `ask`, and every `env` entry, in the
 `Bearer` and `Basic` credentials, URLs with a password, and long random strings. It names each one by where it
 is and what it looks like, never printing the secret itself, and exits 1 if it finds any, or if a
 file can't be checked. It only reads: it changes nothing and records nothing.
+
+It also asks git whether each file could leave this machine, and says so under the file.
+`settings.local.json` is meant to stay on this machine, so the scan says so whenever git tracks it,
+doesn't ignore it, or ignores it only through this machine's own git settings (such as your global
+ignore file) rather than the repository's `.gitignore`. `settings.json` is meant to be shared, so
+the scan says so only when that file holds possible secrets. What git says doesn't change the exit
+code, but if git can't answer about a file, the scan exits 1, since it can't vouch for that file.
 
 It is a quick check, not a guarantee: it can miss a secret, and flag something that isn't one. If it
 finds a real secret, remove it from the file. If the file has ever left this machine (committed,
@@ -238,6 +246,11 @@ To be precise: the only files it opens are `.claude/settings.local.json`, `.clau
 `~/.policywatch/`. To notice the `.claude` folder being deleted and
 recreated, it also watches your project folder's top-level entries for changes, but it never opens
 them.
+
+`policywatch scan` also runs `git` on this machine, to ask whether each settings file is tracked or
+ignored. Git reads the repository's list of tracked files, its ignore files and your git config, but
+not your source code. policywatch turns off the repository's `core.fsmonitor` setting, which could
+otherwise make git start another program.
 
 The history log keeps every set of permissions policywatch saves, restores or finds, with no expiry. Nothing
 else from your settings file, such as `env`, is ever written to it. But permission rules can hold
