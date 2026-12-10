@@ -55,7 +55,7 @@ const MATCHES: [what: string, pattern: string, path: string, matches: boolean][]
   ['** at the end, after a wildcard', '*a**', 'xab', true],
   ["** crosses a carriage return, as Go's . does", '**/*.json', 'a\r/b.json', true],
   ['but not a newline', '**/*.json', 'a\n/b.json', false],
-  ['every character of the pattern counts, a line separator too', '? x', 'a x', true],
+  ['every character of the pattern counts, a line separator too', '?\u{2028}x', 'a\u{2028}x', true],
   // Docker escapes . + ( ) and $.
   ['+ is a plain character', '?+', 'a+', true],
   ['not "one or more"', '?+', 'ab', false],
@@ -120,7 +120,7 @@ const UNFOLLOWED: [what: string, pattern: string][] = [
   ['a backslash before a letter', '?\\d'],
   ['a backslash before a letter in brackets', '[\\d]'],
   ['a backslash before a digit', '?\\1'],
-  ['a backslash before a non-ASCII character', '\\é'],
+  ['a backslash before a non-ASCII character', '\\\u{e9}'],
   ['a named class in brackets', '[[:alpha:]]'],
   ['a * in brackets', '[*]'],
   ['a ? in brackets', '[?]'],

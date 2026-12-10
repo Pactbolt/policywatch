@@ -55,9 +55,9 @@ const READINGS: [what: string, text: string, patterns: Reading[]][] = [
   ],
   // Docker sends the patterns in a header that can't hold control characters, unless one pattern
   // has a non-ASCII character: then it percent-encodes them all.
-  ['a tab inside a pattern, when another has a non-ASCII character', 'a\tb\né\n', [pattern('a\tb'), pattern('é')]],
+  ['a tab inside a pattern, when another has a non-ASCII character', 'a\tb\n\u{e9}\n', [pattern('a\tb'), pattern('\u{e9}')]],
   ['a byte order mark on a later line counts', 'a\tb\n\u{feff}x\n', [pattern('a\tb'), pattern('\u{feff}x')]],
-  ['so does a no-break space inside a pattern', 'a\tb\nx y\n', [pattern('a\tb'), pattern('x y')]],
+  ['so does a no-break space inside a pattern', 'a\tb\nx\u{a0}y\n', [pattern('a\tb'), pattern('x\u{a0}y')]],
   ['a control character that is not ASCII', 'a\u0085b\n', [pattern('a\u0085b')]],
   ['control characters in a comment, which is never sent', '#a\tb\n.claude\n', [pattern('.claude')]],
 ];
@@ -110,10 +110,10 @@ const UNSENDABLE: [what: string, text: string, line: number][] = [
   ['a NUL', 'a\0b\n', 1],
   ['a delete character', 'a\u007fb\n', 1],
   ['the first of two', 'a\tb\nc\td\n', 1],
-  ['with a non-ASCII character only in a comment', '# é\na\tb\n', 2],
+  ['with a non-ASCII character only in a comment', '# \u{e9}\na\tb\n', 2],
   ['with only the byte order mark at the start', '\u{feff}a\tb\n', 1],
-  ['with a no-break space trimmed off the end of a line', 'a\tb\n x\n', 1],
-  ['with a no-break space trimmed after an !', 'a\tb\n! x\n', 1],
+  ['with a no-break space trimmed off the end of a line', 'a\tb\n\u{a0}x\n', 1],
+  ['with a no-break space trimmed after an !', 'a\tb\n!\u{a0}x\n', 1],
 ];
 
 for (const [what, text, line] of UNSENDABLE) {
