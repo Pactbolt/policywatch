@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -55,6 +55,11 @@ test('--version prints the version from package.json', () => {
 
 test('--help shows usage for policywatch', () => {
   assert.match(runCli(['--help']).stdout, /^Usage: policywatch/);
+});
+
+test('the build leaves the CLI executable, so a command linked to it keeps working after a rebuild', async () => {
+  // The test script builds first, so this is the file a fresh build wrote.
+  assert.equal(((await stat(CLI_PATH)).mode & 0o777).toString(8), '755');
 });
 
 test('init saves a baseline under HOME and reports the rules it protects', async (t) => {

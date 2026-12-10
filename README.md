@@ -1,6 +1,26 @@
 # policywatch
 
-**A local tripwire that alerts you when your Claude Code permission rules are loosened behind your back, and puts them back.**
+**A history and an undo button for your Claude Code permission rules.**
+
+Claude Code keeps the rules for what it may do without asking you in `.claude/settings.local.json`,
+and they change more often than you might think: you approve a command and Claude Code saves a rule,
+or a hook or script edits the file. policywatch keeps track of those rules for you:
+
+- **Watch:** `policywatch watch` alerts you as soon as the rules get looser, such as a `deny` or
+  `ask` rule removed or an `allow` rule added.
+- **Undo:** `policywatch revert` puts your saved rules back and leaves the rest of the file alone.
+  `policywatch accept` approves the change instead.
+- **History:** `policywatch history` shows each change to the rules that policywatch has seen, and
+  when it happened, from a hash-chained log.
+- **Scan:** `policywatch scan` finds passwords and tokens saved in your settings files without
+  printing them, and warns you when git could carry a file off your machine.
+
+Everything runs on your machine, with no network requests and no telemetry: see [Privacy](#privacy).
+
+**Status:** early development. It works and has a full test suite, but it isn't on npm yet, and its
+commands may still change.
+
+When the rules get looser, `watch` shows an alert like this:
 
 ```
  🚨 [policywatch] SECURITY ALERT: Policy Drift Detected

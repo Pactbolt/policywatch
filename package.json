@@ -16,6 +16,7 @@
   "scripts": {
     "prebuild": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
     "build": "tsc",
+    "postbuild": "node -e \"require('node:fs').chmodSync('dist/src/index.js', 0o755)\"",
     "test": "npm run build && node --test \"dist/test/**/*.test.js\"",
     "prepublishOnly": "npm test"
   },
