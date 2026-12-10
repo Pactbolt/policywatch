@@ -1,13 +1,16 @@
 import path from 'node:path';
 import { PolicywatchError } from './baseline.js';
+import { compileDockerPattern } from './dockerPattern.js';
 
-/** A line of a .dockerignore that Docker would refuse to build with. */
+/** A line of a .dockerignore that Docker would refuse to build with, or that policywatch can't follow. */
 export class DockerignoreError extends PolicywatchError {}
 
 /** One pattern of a .dockerignore. An exception (`!`) puts back what earlier patterns left out. */
 export interface DockerignorePattern {
   readonly pattern: string;
   readonly exception: boolean;
+  /** The line of the .dockerignore it is on. */
+  readonly line: number;
 }
 
 // The characters Go's strings.TrimSpace removes. Unlike String.prototype.trim, not a byte order mark.
@@ -34,7 +37,7 @@ interface ReadLine {
  */
 export function readDockerignore(text: string): DockerignorePattern[] {
   const lines = readLines(text);
-  const patterns = lines.map((line) => checkPattern(line.text) ?? refuse(line, 'is not a pattern Docker accepts'));
+  const patterns = lines.map((line) => checkPattern(line) ?? refuse(line, 'is not a pattern Docker accepts'));
   const encoded = lines.some((line) => NON_ASCII.test(line.text));
   const unsendable = encoded ? undefined : lines.find((line) => ASCII_CONTROL.test(line.text));
   if (unsendable !== undefined) {
@@ -80,11 +83,11 @@ function readLine(line: string): string {
 }
 
 /** What patternmatcher.New makes of a line, which it cleans again; undefined if it refuses it. */
-function checkPattern(line: string): DockerignorePattern | undefined {
-  const cleaned = clean(line);
+function checkPattern(line: ReadLine): DockerignorePattern | undefined {
+  const cleaned = clean(line.text);
   const exception = cleaned.startsWith('!');
   const pattern = exception ? cleaned.slice(1) : cleaned;
-  return pattern !== '' && isGoGlob(pattern) ? { pattern, exception } : undefined;
+  return pattern !== '' && isGoGlob(pattern) ? { pattern, exception, line: line.number } : undefined;
 }
 
 /** A path cleaned as Go's filepath.Clean cleans it on Unix: like posix normalize, with no trailing slash. */
@@ -145,4 +148,49 @@ function afterClassChar(chars: readonly string[], index: number): number | undef
     return undefined;
   }
   return chars[index] === '\\' ? index + 2 : index + 1;
+}
+
+/**
+ * Whether a .dockerignore's patterns leave a path in the build context out, as BuildKit decides
+ * it: folder by folder from the top, each pattern's match on a folder carrying down to what is
+ * inside it. A pattern Docker skips (an include once the path is already out, an exception while
+ * it is still in) carries nothing. The path uses /. Throws a DockerignoreError naming the first
+ * line Docker would match whose pattern policywatch can't follow.
+ */
+export function dockerignoreLeavesOut(patterns: readonly DockerignorePattern[], contextPath: string): boolean {
+  const names = contextPath.split('/');
+  let step = { leftOut: false, matched: patterns.map(() => false) };
+  for (let depth = 1; depth <= names.length; depth += 1) {
+    step = matchUsingParentResults(patterns, names.slice(0, depth).join('/'), step.matched);
+  }
+  return step.leftOut;
+}
+
+/** One step of the walk, as patternmatcher's MatchesUsingParentResults takes it. */
+function matchUsingParentResults(
+  patterns: readonly DockerignorePattern[],
+  contextPath: string,
+  parentMatched: readonly boolean[],
+): { leftOut: boolean; matched: boolean[] } {
+  let leftOut = false;
+  const matched: boolean[] = [];
+  for (const [index, pattern] of patterns.entries()) {
+    const evaluated = pattern.exception === leftOut;
+    const match = parentMatched[index] === true || (evaluated && patternMatches(pattern, contextPath));
+    if (match) {
+      leftOut = !pattern.exception;
+    }
+    matched.push(match);
+  }
+  return { leftOut, matched };
+}
+
+function patternMatches(pattern: DockerignorePattern, contextPath: string): boolean {
+  const matcher = compileDockerPattern(pattern.pattern);
+  if (matcher === undefined) {
+    throw new DockerignoreError(
+      `line ${pattern.line} uses a pattern policywatch can't follow, so it can't tell what Docker sends`,
+    );
+  }
+  return matcher(contextPath);
 }
