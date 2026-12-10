@@ -73,6 +73,31 @@ const MATCHES: [what: string, pattern: string, path: string, matches: boolean][]
   ['nor is a number with a leading zero', '?{01}', 'a{01}', true],
   ['nor an unclosed brace', '?{2', 'a{2', true],
   ['and a closing brace alone is plain', '?}', 'a}', true],
+  // Brackets and backslashes go to Go as they are.
+  ['a range in brackets', '.cl[a-z]ude', '.claude', true],
+  ['takes only what is in it', '.cl[a-z]ude', '.cl-ude', false],
+  ['^ first in brackets takes what is not in them', '[^a]claude', '.claude', true],
+  ['and not what is', '[^a]claude', 'aclaude', false],
+  ['so it takes a ^', '[^a]claude', '^claude', true],
+  ['a dot in brackets is only a dot', '[.]claude', '.claude', true],
+  ['not any character', '[.]claude', 'xclaude', false],
+  ['an escaped ] in brackets', '[\\]]', ']', true],
+  ['a [ in brackets', '[[]x', '[x', true],
+  ['an escaped - in brackets is itself', '[a\\-z]', '-', true],
+  ['not a range', '[a\\-z]', 'b', false],
+  ['an escaped ^ first in brackets is itself', '[\\^]x', '^x', true],
+  ['not a negation', '[\\^]x', 'ax', false],
+  ['a range between characters Docker escapes', '[+-.]', ',', true],
+  ['an escaped backslash in brackets', '[\\\\]', '\\', true],
+  ['a backslash makes a dot only a dot', '\\.claude', '.claude', true],
+  ['not any character', '\\.claude', 'xclaude', false],
+  ['an escaped [', '\\[x', '[x', true],
+  ['an escaped *', '\\*', '*', true],
+  ['is no wildcard', '\\*', 'x', false],
+  ['an escaped -', '\\-x', '-x', true],
+  ['an escaped !, the way to match a name that starts with one', '\\!x', '!x', true],
+  ['an escaped backslash', '\\\\x', '\\x', true],
+  ['a ] alone is itself', ']', ']', true],
 ];
 
 for (const [what, pattern, path, matches] of MATCHES) {
@@ -89,9 +114,17 @@ const UNFOLLOWED: [what: string, pattern: string][] = [
   ['a repeat', '?{2}'],
   ['a repeat with no upper limit', '?{2,}'],
   ['a repeat with a range', '?{1,2}'],
-  ['brackets, not followed yet', '[.]claude'],
-  ['a closing bracket alone, not followed yet', ']'],
-  ['a backslash, not followed yet', '\\.claude'],
+  // Docker leaves out "a1" but not "ad" for ?\d, "1" for [\d], "a" for [[:alpha:]], and "]" but
+  // not "*" for [*], as it writes Go's [^/]* inside the brackets; it sends "?" for [?]. Go refuses
+  // the expression for ?\1, \é and [z-a], and Docker fails the build.
+  ['a backslash before a letter', '?\\d'],
+  ['a backslash before a letter in brackets', '[\\d]'],
+  ['a backslash before a digit', '?\\1'],
+  ['a backslash before a non-ASCII character', '\\é'],
+  ['a named class in brackets', '[[:alpha:]]'],
+  ['a * in brackets', '[*]'],
+  ['a ? in brackets', '[?]'],
+  ['a range that runs backwards', '[z-a]'],
 ];
 
 for (const [what, pattern] of UNFOLLOWED) {
