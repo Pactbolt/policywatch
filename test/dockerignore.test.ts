@@ -52,6 +52,13 @@ const READINGS: [what: string, text: string, patterns: DockerignorePattern[]][] 
       pattern('**/.claude/**'),
     ],
   ],
+  // Docker sends the patterns in a header that can't hold control characters, unless one pattern
+  // has a non-ASCII character: then it percent-encodes them all.
+  ['a tab inside a pattern, when another has a non-ASCII character', 'a\tb\né\n', [pattern('a\tb'), pattern('é')]],
+  ['a byte order mark on a later line counts', 'a\tb\n\u{feff}x\n', [pattern('a\tb'), pattern('\u{feff}x')]],
+  ['so does a no-break space inside a pattern', 'a\tb\nx y\n', [pattern('a\tb'), pattern('x y')]],
+  ['a control character that is not ASCII', 'a\u0085b\n', [pattern('a\u0085b')]],
+  ['control characters in a comment, which is never sent', '#a\tb\n.claude\n', [pattern('.claude')]],
 ];
 
 for (const [what, text, patterns] of READINGS) {
@@ -75,6 +82,7 @@ const REFUSED: [what: string, text: string, line: number][] = [
   ['a backslash alone', '\\\n', 1],
   ['a trailing backslash', '.claude\\\n', 1],
   ['a bad line after good ones, counting comments and blank lines', '.claude\r\n# fine\r\n\r\n[\r\n', 4],
+  ['a bad line after one with a tab, which Docker reports first', 'a\tb\n[\n', 2],
 ];
 
 for (const [what, text, line] of REFUSED) {
@@ -82,6 +90,28 @@ for (const [what, text, line] of REFUSED) {
     assert.throws(() => readDockerignore(text), {
       name: 'DockerignoreError',
       message: `line ${line} is not a pattern Docker accepts, so Docker would refuse to build`,
+    });
+  });
+}
+
+const UNSENDABLE: [what: string, text: string, line: number][] = [
+  ['a tab inside a pattern', '.claude\na\tb\n', 2],
+  ['a tab inside an exception', '*\n!a\tb\n', 2],
+  ['another control character', 'a\u0001b\n', 1],
+  ['a NUL', 'a\0b\n', 1],
+  ['a delete character', 'a\u007fb\n', 1],
+  ['the first of two', 'a\tb\nc\td\n', 1],
+  ['with a non-ASCII character only in a comment', '# é\na\tb\n', 2],
+  ['with only the byte order mark at the start', '\u{feff}a\tb\n', 1],
+  ['with a no-break space trimmed off the end of a line', 'a\tb\n x\n', 1],
+  ['with a no-break space trimmed after an !', 'a\tb\n! x\n', 1],
+];
+
+for (const [what, text, line] of UNSENDABLE) {
+  test(`a .dockerignore that Docker can't send names the line: ${what}`, () => {
+    assert.throws(() => readDockerignore(text), {
+      name: 'DockerignoreError',
+      message: `line ${line} has a control character such as a tab inside it, so Docker would refuse to build`,
     });
   });
 }

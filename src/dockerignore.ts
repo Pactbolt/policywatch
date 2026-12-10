@@ -13,15 +13,37 @@ export interface DockerignorePattern {
 // The characters Go's strings.TrimSpace removes. Unlike String.prototype.trim, not a byte order mark.
 const GO_SPACE = '[\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]';
 const EDGE_SPACE = new RegExp(`^${GO_SPACE}+|${GO_SPACE}+$`, 'g');
+// What the header that carries the patterns can't hold, and what makes Docker percent-encode them.
+const ASCII_CONTROL = /[\0-\x1f\x7f]/u;
+const NON_ASCII = /[^\0-\x7f]/u;
+
+/** A line as ignorefile.ReadAll leaves it, and its number in the file. */
+interface ReadLine {
+  readonly number: number;
+  readonly text: string;
+}
 
 /**
  * The patterns in a .dockerignore's text, read in Docker's two passes. First each line, as
  * ignorefile.ReadAll reads it: the file's byte order mark is dropped, a line that starts with `#`
  * is a comment, lines are trimmed and blank ones skipped, and the path after any `!` is cleaned,
- * with no leading slash. Then each pattern, as patternmatcher.New checks it. Throws a
- * DockerignoreError naming the first line Docker would refuse; never quotes the file.
+ * with no leading slash. Then each pattern, as patternmatcher.New checks it. Docker then sends
+ * the lines in a header, which can't hold a control character such as a tab, unless one line has a
+ * non-ASCII character and Docker percent-encodes them all. Throws a DockerignoreError naming the
+ * first line Docker would refuse; never quotes the file.
  */
 export function readDockerignore(text: string): DockerignorePattern[] {
+  const lines = readLines(text);
+  const patterns = lines.map((line) => checkPattern(line.text) ?? refuse(line, 'is not a pattern Docker accepts'));
+  const encoded = lines.some((line) => NON_ASCII.test(line.text));
+  const unsendable = encoded ? undefined : lines.find((line) => ASCII_CONTROL.test(line.text));
+  if (unsendable !== undefined) {
+    refuse(unsendable, 'has a control character such as a tab inside it');
+  }
+  return patterns;
+}
+
+function readLines(text: string): ReadLine[] {
   return text.split('\n').flatMap((rawLine, index) => {
     // A Windows line ending's \r goes with the trimming.
     const line = index === 0 ? rawLine.replace(/^\u{feff}/u, '') : rawLine;
@@ -32,12 +54,12 @@ export function readDockerignore(text: string): DockerignorePattern[] {
     if (trimmed === '') {
       return [];
     }
-    const pattern = checkPattern(readLine(trimmed));
-    if (pattern === undefined) {
-      throw new DockerignoreError(`line ${index + 1} is not a pattern Docker accepts, so Docker would refuse to build`);
-    }
-    return [pattern];
+    return [{ number: index + 1, text: readLine(trimmed) }];
   });
+}
+
+function refuse(line: ReadLine, problem: string): never {
+  throw new DockerignoreError(`line ${line.number} ${problem}, so Docker would refuse to build`);
 }
 
 function trimSpace(text: string): string {
