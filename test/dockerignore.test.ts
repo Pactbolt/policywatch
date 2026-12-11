@@ -112,7 +112,8 @@ const UNSENDABLE: [what: string, text: string, line: number][] = [
   ['the first of two', 'a\tb\nc\td\n', 1],
   ['with a non-ASCII character only in a comment', '# \u{e9}\na\tb\n', 2],
   ['with only the byte order mark at the start', '\u{feff}a\tb\n', 1],
-  ['with a no-break space trimmed off the end of a line', 'a\tb\n\u{a0}x\n', 1],
+  ['with a no-break space trimmed off the start of a line', 'a\tb\n\u{a0}x\n', 1],
+  ['with a no-break space trimmed off the end of a line', 'a\tb\nx\u{a0}\n', 1],
   ['with a no-break space trimmed after an !', 'a\tb\n!\u{a0}x\n', 1],
 ];
 
