@@ -71,6 +71,43 @@ const WITH_A_DOCKERIGNORE: [what: string, top: Record<string, string | null>, fi
   ['.dockerignore leaves out something else', { Dockerfile: '', '.dockerignore': 'node_modules\n' }, LOCAL, SENT],
   ['a compose file and a .dockerignore that leaves .claude out', { 'compose.yaml': '', '.dockerignore': '.claude\n' }, LOCAL, LEFT_OUT],
   ['a folder named .dockerignore is as if there were none', { Dockerfile: '', '.dockerignore': null }, LOCAL, SENT],
+  // A Dockerfile's own ignore file, next to it, replaces .dockerignore for a build with that Dockerfile.
+  ["the Dockerfile's own file leaves .claude out", { Dockerfile: '', 'Dockerfile.dockerignore': '.claude\n' }, LOCAL, LEFT_OUT],
+  ["app.Dockerfile's own file", { 'app.Dockerfile': '', 'app.Dockerfile.dockerignore': '.claude\n' }, LOCAL, LEFT_OUT],
+  ["Dockerfile.dev's own file", { 'Dockerfile.dev': '', 'Dockerfile.dev.dockerignore': '.claude\n' }, LOCAL, LEFT_OUT],
+  [
+    'an empty own file replaces a .dockerignore that leaves .claude out',
+    { Dockerfile: '', 'Dockerfile.dockerignore': '', '.dockerignore': '.claude\n' },
+    LOCAL,
+    { result: 'sent', ignoreFiles: ['Dockerfile.dockerignore'] },
+  ],
+  ["a Dockerfile doesn't use another's own file", { Dockerfile: '', 'Dockerfile.dev': '', 'Dockerfile.dev.dockerignore': '.claude\n' }, LOCAL, SENT],
+  ['an own file with no Dockerfile is not used', { 'compose.yaml': '', 'Dockerfile.dockerignore': '.claude\n' }, LOCAL, SENT],
+  [
+    ".dockerignore isn't read when each Dockerfile has its own file",
+    { Dockerfile: '', 'Dockerfile.dockerignore': '.claude\n', '.dockerignore': '[\n' },
+    LOCAL,
+    LEFT_OUT,
+  ],
+  [
+    'a folder in place of an own file, so .dockerignore is used',
+    { Dockerfile: '', 'Dockerfile.dockerignore': null, '.dockerignore': '.claude\n' },
+    LOCAL,
+    LEFT_OUT,
+  ],
+  [
+    'each ignore file that would send it is named, in the order of the Dockerfiles',
+    { 'app.Dockerfile': '', 'app.Dockerfile.dockerignore': '', Dockerfile: '', 'Dockerfile.dockerignore': '', '.dockerignore': '.claude\n' },
+    LOCAL,
+    { result: 'sent', ignoreFiles: ['Dockerfile.dockerignore', 'app.Dockerfile.dockerignore'] },
+  ],
+  ['.dockerignore is named once for two Dockerfiles', { Dockerfile: '', 'Dockerfile.dev': '' }, LOCAL, SENT],
+  [
+    'an own file that leaves it out is not named',
+    { Dockerfile: '', 'Dockerfile.dockerignore': '.claude\n', 'Dockerfile.dev': '' },
+    LOCAL,
+    SENT,
+  ],
 ];
 
 for (const [what, top, file, expected] of WITH_A_DOCKERIGNORE) {
@@ -101,6 +138,23 @@ for (const [what, ignore, message] of UNCHECKABLE) {
     await assert.rejects(dockerExposure(dir, path.join(dir, LOCAL)), { name: 'DockerCheckError', message });
   });
 }
+
+test("a Dockerfile's own file with a pattern policywatch can't follow can't be checked, and is named", async (t) => {
+  const dir = await project(t, { Dockerfile: '', 'Dockerfile.dockerignore': '[[:alpha:]]\n' });
+  await assert.rejects(dockerExposure(dir, path.join(dir, LOCAL)), {
+    name: 'DockerCheckError',
+    message: "Dockerfile.dockerignore line 1 uses a pattern policywatch can't follow, so it can't tell what Docker sends",
+  });
+});
+
+test("a Dockerfile's own file that can't be read can't be checked", { skip: AS_ROOT }, async (t) => {
+  const dir = await project(t, { Dockerfile: '', 'Dockerfile.dockerignore': '.claude\n', '.dockerignore': '.claude\n' });
+  await chmod(path.join(dir, 'Dockerfile.dockerignore'), 0o000);
+  await assert.rejects(dockerExposure(dir, path.join(dir, LOCAL)), {
+    name: 'DockerCheckError',
+    message: /^Dockerfile\.dockerignore could not be read: EACCES/,
+  });
+});
 
 test("a .dockerignore that can't be read can't be checked", { skip: AS_ROOT }, async (t) => {
   const dir = await project(t, { Dockerfile: '', '.dockerignore': '.claude\n' });
