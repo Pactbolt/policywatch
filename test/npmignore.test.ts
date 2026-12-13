@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { npmignoreLeavesOut, readNpmignore } from '../src/npmignore.js';
+import { NpmignoreError, npmignoreLeavesOut, readNpmignore } from '../src/npmignore.js';
 
 // Every reading here was checked against npm 11.17's own ignore-walk: the rules it builds from
 // the same text have the same patterns, and the same ones are exceptions.
@@ -122,4 +122,12 @@ test('a rule as long as npm can read, but too large for it to match, is an error
     name: 'NpmignoreError',
     message: "line 2 is a rule npm can't match, so npm would fail to pack",
   });
+});
+
+test("the error for a rule npm can't match carries that rule, so its file can be named", () => {
+  const rules = readNpmignore(`b\n${LONGEST}\n`);
+  assert.throws(
+    () => npmignoreLeavesOut(() => rules, 'a'),
+    (error: unknown) => error instanceof NpmignoreError && error.rule === rules[1],
+  );
 });

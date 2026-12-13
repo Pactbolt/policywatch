@@ -44,25 +44,45 @@ export async function npmExposure(project: string, file: string): Promise<NpmExp
   // What npm has listed so far, by path from the top. npm walks only into real folders and packs
   // only real files: it skips a link, wherever it leads.
   const listed = new Map<string, Dirent>();
-  // Called only for the folders the rules let npm into, so as npm it reads nothing in the others.
-  const leftOut = npmignoreLeavesOut(
-    (folder) => (folder === '' || listed.get(folder)?.isDirectory() === true ? ignoreRules(project, folder, listed) : []),
-    packagePath,
-  );
+  // The ignore file each rule is from, by path from the top, to name it if npm can't match the rule.
+  const sources = new Map<NpmignoreRule, string>();
+  let leftOut: boolean;
+  try {
+    // Called only for the folders the rules let npm into, so as npm it reads nothing in the others.
+    leftOut = npmignoreLeavesOut(
+      (folder) =>
+        folder === '' || listed.get(folder)?.isDirectory() === true ? ignoreRules(project, folder, listed, sources) : [],
+      packagePath,
+    );
+  } catch (error) {
+    const source = error instanceof NpmignoreError && error.rule !== undefined ? sources.get(error.rule) : undefined;
+    if (source !== undefined) {
+      throw new NpmCheckError(`${source} ${messageOf(error)}`, { cause: error });
+    }
+    throw error;
+  }
   return !leftOut && listed.get(packagePath)?.isFile() === true ? { result: 'packed' } : { result: 'left out' };
 }
 
 /**
  * The rules of the ignore file npm follows in `folder`, a path from the top, after reading every
- * ignore file there as npm does: none if it has none. Adds what is in the folder to `listed`.
+ * ignore file there as npm does: none if it has none. Adds what is in the folder to `listed`, and
+ * the file of each rule read to `sources`.
  */
-function ignoreRules(project: string, folder: string, listed: Map<string, Dirent>): NpmignoreRule[] {
+function ignoreRules(
+  project: string,
+  folder: string,
+  listed: Map<string, Dirent>,
+  sources: Map<NpmignoreRule, string>,
+): NpmignoreRule[] {
   const entries = listFolder(project, folder);
   for (const entry of entries) {
     listed.set(fromTop(folder, entry.name), entry);
   }
   const names = entries.map((entry) => entry.name);
-  const read = IGNORE_FILES.filter((name) => names.includes(name)).map((name) => readIgnoreFile(project, fromTop(folder, name)));
+  const read = IGNORE_FILES.filter((name) => names.includes(name)).map((name) =>
+    readIgnoreFile(project, fromTop(folder, name), sources),
+  );
   return read[0] ?? [];
 }
 
@@ -76,8 +96,8 @@ function listFolder(project: string, folder: string): Dirent[] {
   }
 }
 
-/** The rules of the ignore file `name`, a path from the top. */
-function readIgnoreFile(project: string, name: string): NpmignoreRule[] {
+/** The rules of the ignore file `name`, a path from the top, each added to `sources`. */
+function readIgnoreFile(project: string, name: string, sources: Map<NpmignoreRule, string>): NpmignoreRule[] {
   let text: string;
   try {
     // A folder or a link to nothing by this name fails npm too; a link to a file is followed.
@@ -85,14 +105,19 @@ function readIgnoreFile(project: string, name: string): NpmignoreRule[] {
   } catch (error) {
     throw new NpmCheckError(`${name} could not be read: ${messageOf(error)}`, { cause: error });
   }
+  let rules: NpmignoreRule[];
   try {
-    return readNpmignore(text);
+    rules = readNpmignore(text);
   } catch (error) {
     if (error instanceof NpmignoreError) {
       throw new NpmCheckError(`${name} ${error.message}`, { cause: error });
     }
     throw error;
   }
+  for (const rule of rules) {
+    sources.set(rule, name);
+  }
+  return rules;
 }
 
 function fromTop(folder: string, name: string): string {

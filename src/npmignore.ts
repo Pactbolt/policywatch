@@ -2,7 +2,15 @@ import { Minimatch } from 'minimatch';
 import { messageOf, PolicywatchError } from './baseline.js';
 
 /** A rule npm can't use, so npm would fail to pack. */
-export class NpmignoreError extends PolicywatchError {}
+export class NpmignoreError extends PolicywatchError {
+  /** The rule, when npm can't match it: such a rule is only found by matching it. */
+  readonly rule: NpmignoreRule | undefined;
+
+  constructor(message: string, options?: ErrorOptions & { readonly rule?: NpmignoreRule }) {
+    super(message, options);
+    this.rule = options?.rule;
+  }
+}
 
 /** One rule of an ignore file npm reads, and the line it is on. */
 export interface NpmignoreRule {
@@ -67,9 +75,10 @@ function filterEntry(folder: Folder, entry: string, partial: boolean, entryBasen
       return false;
     }
   }
-  for (const { line, matcher } of folder.rules) {
+  for (const rule of folder.rules) {
+    const { matcher } = rule;
     // A rule can only change the answer: a ! rule only matters to what is left out, and the others to what is let in.
-    if (matcher.negate !== included && matching(line, () => matches(matcher, entry, partial, entryBasename))) {
+    if (matcher.negate !== included && matching(rule, () => matches(matcher, entry, partial, entryBasename))) {
       included = matcher.negate;
     }
   }
@@ -99,12 +108,12 @@ function matches(rule: Minimatch, entry: string, partial: boolean, entryBasename
 }
 
 /** `match()`; npm fails on a rule minimatch can't match, such as one whose regular expression is too large. */
-function matching(line: number, match: () => boolean): boolean {
+function matching(rule: NpmignoreRule, match: () => boolean): boolean {
   try {
     return match();
   } catch (error) {
     // Not the message: it holds the whole regular expression.
-    throw new NpmignoreError(`line ${line} is a rule npm can't match, so npm would fail to pack`, { cause: error });
+    throw new NpmignoreError(`line ${rule.line} is a rule npm can't match, so npm would fail to pack`, { cause: error, rule });
   }
 }
 

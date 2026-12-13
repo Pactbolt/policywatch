@@ -183,6 +183,12 @@ const BAD_IGNORE_FILES: [what: string, files: Record<string, string | null>, mes
     { '.claude/.npmignore': 'other.json\n', '.claude/.gitignore': `${'a'.repeat(65537)}\n` },
     ".claude/.gitignore line 1 is a rule npm can't read (pattern is too long), so npm would fail to pack",
   ],
+  // npm fails on such a rule when it first matches it; the top .npmignore has a line 2 too.
+  [
+    'a .claude/.gitignore with a rule too large for npm to match',
+    { '.npmignore': 'node_modules\ndist\n', '.claude/.gitignore': `other.json\n${'a'.repeat(65536)}\n` },
+    ".claude/.gitignore line 2 is a rule npm can't match, so npm would fail to pack",
+  ],
 ];
 
 for (const [what, files, message] of BAD_IGNORE_FILES) {
