@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, type Dirent } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { isMissingFile, messageOf, PolicywatchError } from './baseline.js';
@@ -12,7 +12,7 @@ export type NpmExposure =
   | { result: 'private' }
   /** package.json has no name or no version, so npm can't pack or publish the package. */
   | { result: 'no name or version' }
-  /** The ignore files npm follows leave it out. */
+  /** The ignore files npm follows leave it out, or it or a folder on the way is a link, or it isn't there. */
   | { result: 'left out' }
   /** npm would put it in the package it publishes. */
   | { result: 'packed' };
@@ -20,7 +20,7 @@ export type NpmExposure =
 /** package.json or an ignore file couldn't be read or followed, so the answer is unknown. */
 export class NpmCheckError extends PolicywatchError {}
 
-// In each folder npm uses the first of these it finds, by its exact name.
+// In each folder npm reads each of these it finds, by its exact name, and follows the first.
 const IGNORE_FILES = ['.npmignore', '.gitignore'];
 
 /**
@@ -41,42 +41,62 @@ export async function npmExposure(project: string, file: string): Promise<NpmExp
     return { result: 'no name or version' };
   }
   const packagePath = path.relative(project, file).split(path.sep).join('/');
-  // Called only for the folders npm enters, so as npm it reads nothing in a folder it leaves out.
-  const leftOut = npmignoreLeavesOut((folder) => ignoreRules(project, folder), packagePath);
-  return leftOut ? { result: 'left out' } : { result: 'packed' };
+  // What npm has listed so far, by path from the top. npm walks only into real folders and packs
+  // only real files: it skips a link, wherever it leads.
+  const listed = new Map<string, Dirent>();
+  // Called only for the folders the rules let npm into, so as npm it reads nothing in the others.
+  const leftOut = npmignoreLeavesOut(
+    (folder) => (folder === '' || listed.get(folder)?.isDirectory() === true ? ignoreRules(project, folder, listed) : []),
+    packagePath,
+  );
+  return !leftOut && listed.get(packagePath)?.isFile() === true ? { result: 'packed' } : { result: 'left out' };
 }
 
-/** The rules of the ignore file npm follows in `folder`, a path from the top: none if it has none. */
-function ignoreRules(project: string, folder: string): NpmignoreRule[] {
-  const folderPath = path.join(project, folder);
-  let names: string[];
+/**
+ * The rules of the ignore file npm follows in `folder`, a path from the top, after reading every
+ * ignore file there as npm does: none if it has none. Adds what is in the folder to `listed`.
+ */
+function ignoreRules(project: string, folder: string, listed: Map<string, Dirent>): NpmignoreRule[] {
+  const entries = listFolder(project, folder);
+  for (const entry of entries) {
+    listed.set(fromTop(folder, entry.name), entry);
+  }
+  const names = entries.map((entry) => entry.name);
+  const read = IGNORE_FILES.filter((name) => names.includes(name)).map((name) => readIgnoreFile(project, fromTop(folder, name)));
+  return read[0] ?? [];
+}
+
+function listFolder(project: string, folder: string): Dirent[] {
   try {
-    names = readdirSync(folderPath);
+    return readdirSync(path.join(project, folder), { withFileTypes: true });
   } catch (error) {
     throw new NpmCheckError(`Could not list ${folder === '' ? "the project's folder" : folder}: ${messageOf(error)}`, {
       cause: error,
     });
   }
-  const name = IGNORE_FILES.find((candidate) => names.includes(candidate));
-  if (name === undefined) {
-    return [];
-  }
-  const shown = folder === '' ? name : `${folder}/${name}`;
+}
+
+/** The rules of the ignore file `name`, a path from the top. */
+function readIgnoreFile(project: string, name: string): NpmignoreRule[] {
   let text: string;
   try {
-    // A folder or a link to nothing by this name fails npm too.
-    text = readFileSync(path.join(folderPath, name), 'utf8');
+    // A folder or a link to nothing by this name fails npm too; a link to a file is followed.
+    text = readFileSync(path.join(project, name), 'utf8');
   } catch (error) {
-    throw new NpmCheckError(`${shown} could not be read: ${messageOf(error)}`, { cause: error });
+    throw new NpmCheckError(`${name} could not be read: ${messageOf(error)}`, { cause: error });
   }
   try {
     return readNpmignore(text);
   } catch (error) {
     if (error instanceof NpmignoreError) {
-      throw new NpmCheckError(`${shown} ${error.message}`, { cause: error });
+      throw new NpmCheckError(`${name} ${error.message}`, { cause: error });
     }
     throw error;
   }
+}
+
+function fromTop(folder: string, name: string): string {
+  return folder === '' ? name : `${folder}/${name}`;
 }
 
 /** package.json's fields, parsed as npm parses them, or undefined if there is no package.json. */

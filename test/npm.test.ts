@@ -141,6 +141,14 @@ const IGNORED: [what: string, files: Record<string, string | null>, file: string
   ],
   // npm never enters a folder that the rules above it leave out, so it reads nothing in it.
   ['.claude is left out, so a folder named .claude/.npmignore is never read', { '.npmignore': '.claude\n', '.claude/.npmignore': null }, LOCAL, LEFT_OUT],
+  // npm reads every ignore file in a folder, then follows only the first.
+  [
+    'a .gitignore that .npmignore overrides is read but never matched, so a rule too large to match is no error',
+    { '.npmignore': 'node_modules\n', '.gitignore': `${'a'.repeat(65536)}\n` },
+    LOCAL,
+    PACKED,
+  ],
+  ['a file that is not there is not packed', {}, SHARED, LEFT_OUT],
 ];
 
 for (const [what, files, file, expected] of IGNORED) {
@@ -163,6 +171,17 @@ const BAD_IGNORE_FILES: [what: string, files: Record<string, string | null>, mes
     'an .npmignore with a rule too long for npm to read',
     { '.npmignore': `node_modules\n${'a'.repeat(65537)}\n` },
     ".npmignore line 2 is a rule npm can't read (pattern is too long), so npm would fail to pack",
+  ],
+  // npm reads every ignore file in a folder before it follows only the first.
+  [
+    'a folder named .gitignore, though .npmignore overrides it',
+    { '.npmignore': 'node_modules\n', '.gitignore': null },
+    /^\.gitignore could not be read: EISDIR/,
+  ],
+  [
+    'a .claude/.gitignore with a rule too long for npm to read, though .claude/.npmignore overrides it',
+    { '.claude/.npmignore': 'other.json\n', '.claude/.gitignore': `${'a'.repeat(65537)}\n` },
+    ".claude/.gitignore line 1 is a rule npm can't read (pattern is too long), so npm would fail to pack",
   ],
 ];
 
@@ -223,4 +242,48 @@ test("a .claude folder that can't be listed is never listed when .claude is left
   await unlisted(path.join(dir, '.claude'), async () => {
     assert.deepEqual(await npmExposure(dir, path.join(dir, LOCAL)), LEFT_OUT);
   });
+});
+
+/**
+ * A package with `top` whose .claude is a link to a folder outside it, holding the settings file
+ * and `inside`: npm would walk a folder inside the package for itself.
+ */
+async function linkedClaude(t: TestContext, top: Record<string, string | null>, inside: Record<string, string | null>): Promise<string> {
+  const dir = await project(t, { 'package.json': PACKAGE, ...top });
+  const real = await mkdtemp(path.join(tmpdir(), 'policywatch-test-'));
+  t.after(() => rm(real, { recursive: true, force: true }));
+  await writeFile(path.join(real, 'settings.local.json'), '{}');
+  for (const [name, text] of Object.entries(inside)) {
+    await (text === null ? mkdir(path.join(real, name)) : writeFile(path.join(real, name), text));
+  }
+  await rm(path.join(dir, '.claude'), { recursive: true });
+  await symlink(real, path.join(dir, '.claude'));
+  return dir;
+}
+
+// npm walks only into real folders and packs only real files: it skips a link, wherever it leads.
+test('a .claude that is a link to a folder is never walked into, so nothing in it is packed or read', async (t) => {
+  const dir = await linkedClaude(t, {}, { '.npmignore': null });
+  assert.deepEqual(await npmExposure(dir, path.join(dir, LOCAL)), LEFT_OUT);
+});
+
+test("a .claude that is a link is skipped only after the top folder's ignore files are read", async (t) => {
+  const dir = await linkedClaude(t, { '.npmignore': null }, {});
+  await assert.rejects(npmExposure(dir, path.join(dir, LOCAL)), {
+    name: 'NpmCheckError',
+    message: /^\.npmignore could not be read: EISDIR/,
+  });
+});
+
+test('a settings file that is a link to a file is left out', async (t) => {
+  const dir = await project(t, { 'package.json': PACKAGE, 'real.json': '{}' });
+  await rm(path.join(dir, LOCAL));
+  await symlink(path.join(dir, 'real.json'), path.join(dir, LOCAL));
+  assert.deepEqual(await npmExposure(dir, path.join(dir, LOCAL)), LEFT_OUT);
+});
+
+test('an ignore file that is a link to a file is followed', async (t) => {
+  const dir = await project(t, { 'package.json': PACKAGE, 'rules.txt': 'settings.local.json\n' });
+  await symlink(path.join(dir, 'rules.txt'), path.join(dir, '.claude', '.npmignore'));
+  assert.deepEqual(await npmExposure(dir, path.join(dir, LOCAL)), LEFT_OUT);
 });
