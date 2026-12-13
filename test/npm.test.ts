@@ -406,3 +406,124 @@ for (const [what, files, message] of BAD_FILES_LISTS) {
     await assert.rejects(npmExposure(dir, path.join(dir, LOCAL)), { name: 'NpmCheckError', message });
   });
 }
+
+const THE_FILE = '.claude/settings.local.json';
+const CLAUDE_LEFT_OUT = { '.npmignore': '.claude\n' };
+
+// Each checked with a real `npm pack --dry-run` (npm 11.17). npm lets in what main, browser and
+// bin name at the top, after every other rule there; main and browser as written, bin tidied first.
+const NAMED_FILES: [what: string, fields: Record<string, unknown>, more: Record<string, string | null>, expected: NpmExposure][] = [
+  ['main as the file', { main: THE_FILE }, CLAUDE_LEFT_OUT, PACKED],
+  ['main as ./ and the file, which npm keeps as written', { main: `./${THE_FILE}` }, CLAUDE_LEFT_OUT, LEFT_OUT],
+  ['main as / and the file', { main: `/${THE_FILE}` }, CLAUDE_LEFT_OUT, PACKED],
+  ['main with .. in it', { main: '.claude/../.claude/settings.local.json' }, CLAUDE_LEFT_OUT, PACKED],
+  ['main with a \\, which npm reads as an escape', { main: '.claude\\settings.local.json' }, CLAUDE_LEFT_OUT, LEFT_OUT],
+  ['main in capitals', { main: THE_FILE.toUpperCase() }, CLAUDE_LEFT_OUT, PACKED],
+  ['main as a pattern', { main: '.claude/*.json' }, CLAUDE_LEFT_OUT, PACKED],
+  ['main as the .claude folder', { main: '.claude' }, CLAUDE_LEFT_OUT, PACKED],
+  [
+    'main as another file in .claude, which lets in the folder but not the leaving out of it',
+    { main: '.claude/hooks/x.js' },
+    { ...CLAUDE_LEFT_OUT, '.claude/hooks': null, '.claude/hooks/x.js': 'x' },
+    PACKED,
+  ],
+  ['main empty', { main: '' }, CLAUDE_LEFT_OUT, LEFT_OUT],
+  ['main as a list of the file, which npm turns into text', { main: [THE_FILE] }, CLAUDE_LEFT_OUT, PACKED],
+  ['main as a list of two, which npm joins with a comma', { main: ['dist/index.js', THE_FILE] }, CLAUDE_LEFT_OUT, LEFT_OUT],
+  ['main as an object', { main: {} }, CLAUDE_LEFT_OUT, LEFT_OUT],
+  ['main with a line break, whose second line npm reads as leaving out the file', { main: `dist/index.js\n${THE_FILE}` }, {}, LEFT_OUT],
+  ['main with spaces around the file', { main: ` ${THE_FILE} ` }, CLAUDE_LEFT_OUT, LEFT_OUT],
+  ['main as the file, which .claude/.npmignore still leaves out', { main: THE_FILE }, { '.claude/.npmignore': 'settings.local.json\n' }, LEFT_OUT],
+  ['main as the bare file name, which npm reads only from the top', { main: 'settings.local.json' }, { '.npmignore': `${THE_FILE}\n` }, LEFT_OUT],
+  ['a files list of dist, and main as the file', { files: ['dist'], main: THE_FILE }, { dist: null }, PACKED],
+  ['a files list of dist, and main as another file in .claude', { files: ['dist'], main: '.claude/hooks/x.js' }, { dist: null }, LEFT_OUT],
+  ['a files list of ! and the file, and main as the file, which npm puts after it', { files: [`!${THE_FILE}`], main: THE_FILE }, {}, PACKED],
+  ['browser as the file', { browser: THE_FILE }, CLAUDE_LEFT_OUT, PACKED],
+  ['browser as an object', { browser: { a: 'b' } }, CLAUDE_LEFT_OUT, LEFT_OUT],
+  ['bin as text naming the file', { bin: THE_FILE }, CLAUDE_LEFT_OUT, PACKED],
+  ['bin as ./ and the file, which npm tidies', { bin: `./${THE_FILE}` }, CLAUDE_LEFT_OUT, PACKED],
+  ['bin as ../ and the file, which npm cuts back to the top', { bin: `../${THE_FILE}` }, CLAUDE_LEFT_OUT, PACKED],
+  ['bin with a \\, which npm turns into /', { bin: '.claude\\settings.local.json' }, CLAUDE_LEFT_OUT, PACKED],
+  ['bin as ..\\ and the file, which npm turns into / before cutting back', { bin: '..\\.claude\\settings.local.json' }, CLAUDE_LEFT_OUT, PACKED],
+  ['bin as the bare file name, which npm reads only from the top', { bin: 'settings.local.json' }, { '.npmignore': `${THE_FILE}\n` }, LEFT_OUT],
+  ['bin with a :, which npm turns into /', { bin: '.claude:settings.local.json' }, CLAUDE_LEFT_OUT, PACKED],
+  ['bin as a list of ./ and the file', { bin: [`./${THE_FILE}`] }, CLAUDE_LEFT_OUT, PACKED],
+  ['bin as an object naming the file', { bin: { x: THE_FILE } }, CLAUDE_LEFT_OUT, PACKED],
+  ['bin true, which npm drops', { bin: true }, CLAUDE_LEFT_OUT, LEFT_OUT],
+  ['bin naming a number, which npm drops', { bin: { x: 1, y: 'dist/index.js' } }, CLAUDE_LEFT_OUT, LEFT_OUT],
+  ['bin naming the file with no name, which npm drops', { bin: { '': THE_FILE } }, CLAUDE_LEFT_OUT, LEFT_OUT],
+  ['bin naming the top, which npm drops', { bin: { x: '/' } }, CLAUDE_LEFT_OUT, LEFT_OUT],
+  [
+    'bin naming the top as a/x, then the file as x: npm drops a/x before renaming it',
+    { bin: { 'a/x': '/', x: THE_FILE } },
+    CLAUDE_LEFT_OUT,
+    PACKED,
+  ],
+  [
+    'bin naming the file as a/x, then dist as x: npm renames a/x to x over dist',
+    { bin: { 'a/x': THE_FILE, x: 'dist/index.js' } },
+    CLAUDE_LEFT_OUT,
+    PACKED,
+  ],
+  [
+    'bin naming the file as x, then dist as a/x: npm renames a/x to x over the file',
+    { bin: { x: THE_FILE, 'a/x': 'dist/index.js' } },
+    CLAUDE_LEFT_OUT,
+    LEFT_OUT,
+  ],
+  [
+    'bin naming the file as a/x, then dist as b/x: npm renames both to x, the last over the first',
+    { bin: { 'a/x': THE_FILE, 'b/x': 'dist/index.js' } },
+    CLAUDE_LEFT_OUT,
+    LEFT_OUT,
+  ],
+  ['bin with a line break, whose second line npm reads as leaving out the file', { bin: { x: `dist/index.js\n${THE_FILE}` } }, {}, LEFT_OUT],
+];
+
+for (const [what, fields, more, expected] of NAMED_FILES) {
+  test(`what npm would publish, by package.json's ${what}`, async (t) => {
+    const dir = await project(t, { 'package.json': packageJson(fields), dist: null, 'dist/index.js': 'x', ...more });
+    assert.deepEqual(await npmExposure(dir, path.join(dir, LOCAL)), expected);
+  });
+}
+
+test('main false lets in nothing, not even a file named false', async (t) => {
+  const dir = await project(t, { 'package.json': packageJson({ main: false }), false: 'x', '.npmignore': 'false\n' });
+  assert.deepEqual(await npmExposure(dir, path.join(dir, 'false')), LEFT_OUT);
+});
+
+// npm fails to pack with each of these.
+const BAD_NAMED_FILES: [what: string, fields: Record<string, unknown>, more: Record<string, string | null>, message: string][] = [
+  [
+    'a main npm cannot turn into text',
+    { main: { toString: 1 } },
+    {},
+    `package.json's "main" can't be turned into text, so npm would fail to pack`,
+  ],
+  [
+    'a browser npm cannot turn into text',
+    { browser: [{ toString: 1 }] },
+    {},
+    `package.json's "browser" can't be turned into text, so npm would fail to pack`,
+  ],
+  ['a bin list with a number', { bin: [THE_FILE, 1] }, {}, `package.json's "bin" has an entry that is not text, so npm would fail to pack`],
+  [
+    'a main too long for npm to read',
+    { main: 'a'.repeat(65535) },
+    {},
+    `package.json's "main" has a pattern npm can't read (pattern is too long), so npm would fail to pack`,
+  ],
+  [
+    'a bin too large for npm to match, once .claude is left out',
+    { bin: { x: 'a'.repeat(65533) } },
+    CLAUDE_LEFT_OUT,
+    `package.json's "bin" has a pattern npm can't match, so npm would fail to pack`,
+  ],
+];
+
+for (const [what, fields, more, message] of BAD_NAMED_FILES) {
+  test(`${what} can't be checked`, async (t) => {
+    const dir = await project(t, { 'package.json': packageJson(fields), ...more });
+    await assert.rejects(npmExposure(dir, path.join(dir, LOCAL)), { name: 'NpmCheckError', message });
+  });
+}

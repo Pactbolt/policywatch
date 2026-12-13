@@ -26,6 +26,9 @@ const IGNORE_FILES = ['.npmignore', '.gitignore'];
 /** Where npm got a rule: an ignore file, by path from the top, or a field of package.json. */
 type RuleSource = { readonly file: string } | { readonly field: string };
 
+/** package.json's fields, of a package npm can pack. */
+type Manifest = Record<string, unknown> & { readonly name: string };
+
 /** The rules npm makes of package.json's files list. */
 interface FilesRules {
   /** Followed in the top folder in place of its ignore files; undefined if there is no list. */
@@ -60,6 +63,7 @@ export async function npmExposure(project: string, file: string): Promise<NpmExp
   // Where each rule is from, to name it if npm can't match the rule.
   const sources = new Map<NpmignoreRule, RuleSource>();
   const list = filesRules(project, manifest['files'], sources);
+  const named = namedRules(manifest, sources);
   // Called only for the folders the rules let npm into, so as npm it reads nothing in the others.
   const rulesIn = (folder: string): NpmignoreRule[] => {
     if (folder !== '' && listed.get(folder)?.isDirectory() !== true) {
@@ -67,7 +71,7 @@ export async function npmExposure(project: string, file: string): Promise<NpmExp
     }
     const followed = ignoreRules(project, folder, listed, sources);
     return folder === ''
-      ? [...(list.top ?? followed), ...list.last]
+      ? [...(list.top ?? followed), ...list.last, ...named]
       : [...followed, ...requiredRules(folder, list.required, sources)];
   };
   let leftOut: boolean;
@@ -125,7 +129,90 @@ function filesRules(project: string, files: unknown, sources: Map<NpmignoreRule,
       top.push(rule);
     }
   }
-  return { top: compileFiles(top, sources), last: compileFiles(last, sources), required };
+  return { top: compileRules('files', top, sources), last: compileRules('files', last, sources), required };
+}
+
+/**
+ * The rules npm adds at the top, after all others there, to let in what package.json's browser,
+ * main and bin name: browser and main as written, bin as npm tidies it first.
+ */
+function namedRules(manifest: Manifest, sources: Map<NpmignoreRule, RuleSource>): NpmignoreRule[] {
+  return [
+    ...compileRules('browser', asWritten('browser', manifest['browser']), sources),
+    ...compileRules('main', asWritten('main', manifest['main']), sources),
+    ...compileRules(
+      'bin',
+      binTargets(manifest['bin'], manifest.name).map((target) => `!/${target}`),
+      sources,
+    ),
+  ];
+}
+
+/** The rule npm makes of `value`, package.json's `field`, turned into text as written: none if it isn't set. */
+function asWritten(field: string, value: unknown): string[] {
+  if (!value) {
+    return [];
+  }
+  try {
+    return [`!/${value}`];
+  } catch (error) {
+    // Such as an object with a "toString" that isn't a function.
+    if (error instanceof TypeError) {
+      throw new NpmCheckError(`package.json's "${field}" can't be turned into text, so npm would fail to pack`, { cause: error });
+    }
+    throw error;
+  }
+}
+
+/**
+ * What package.json's `bin` names, as npm tidies it before packing: text alone is named after the
+ * package, a list by each file's name; then any entry not text or naming nothing is dropped, and
+ * a name with folders in it is cut to its last part, in place, over any entry of that name.
+ */
+function binTargets(bin: unknown, name: string): unknown[] {
+  let named: Record<string, unknown>;
+  if (!bin) {
+    return [];
+  } else if (typeof bin === 'string') {
+    named = { [name]: bin };
+  } else if (Array.isArray(bin)) {
+    named = {};
+    for (const entry of bin as unknown[]) {
+      if (typeof entry !== 'string') {
+        throw new NpmCheckError(`package.json's "bin" has an entry that is not text, so npm would fail to pack`);
+      }
+      named[path.basename(entry)] = entry;
+    }
+  } else if (typeof bin === 'object') {
+    named = { ...(bin as Record<string, unknown>) };
+  } else {
+    return [];
+  }
+  // As npm does it, changing the object while going through it.
+  for (const key in named) {
+    const target = named[key];
+    const base = path.basename(tidyPath(key));
+    const tidied = typeof target === 'string' ? tidyPath(target) : '';
+    if (!base || !tidied) {
+      delete named[key];
+      continue;
+    }
+    if (base !== key) {
+      delete named[key];
+    }
+    named[base] = tidied;
+  }
+  return Object.values(named);
+}
+
+/** `ref` as npm tidies a bin: \ and : as /, from the top with no . or .., and empty if that is the top. */
+function tidyPath(ref: string): string {
+  const tidied = unixify(path.join('.', path.join('/', unixify(ref))));
+  return tidied.startsWith('./') ? '' : tidied;
+}
+
+function unixify(ref: string): string {
+  return ref.replace(/\\|:/gu, '/');
 }
 
 /** How npm takes a files entry naming `target`: a link, or anything else not a file or folder, it skips. */
@@ -146,28 +233,32 @@ function requiredRules(folder: string, required: readonly string[], sources: Map
     return [];
   }
   const inside = required.filter((name) => path.posix.relative(name, folder) === '..');
-  return compileFiles(
+  return compileRules(
+    'files',
     inside.map((name) => `!${path.posix.relative(folder, name)}`),
     sources,
   );
 }
 
-/** `lines`, read as npm reads the rules it makes of the files list. */
-function compileFiles(lines: readonly string[], sources: Map<NpmignoreRule, RuleSource>): NpmignoreRule[] {
+/**
+ * `lines`, made from package.json's `field`, read as npm reads them: joined into one text, so a
+ * line break in a field makes two rules.
+ */
+function compileRules(field: string, lines: readonly string[], sources: Map<NpmignoreRule, RuleSource>): NpmignoreRule[] {
   let rules: NpmignoreRule[];
   try {
     rules = readNpmignore(lines.join('\n'));
   } catch (error) {
     if (error instanceof NpmignoreError) {
       throw new NpmCheckError(
-        `package.json's "files" has a pattern npm can't read (${messageOf(error.cause)}), so npm would fail to pack`,
+        `package.json's "${field}" has a pattern npm can't read (${messageOf(error.cause)}), so npm would fail to pack`,
         { cause: error },
       );
     }
     throw error;
   }
   for (const rule of rules) {
-    sources.set(rule, { field: 'files' });
+    sources.set(rule, { field });
   }
   return rules;
 }
@@ -258,6 +349,6 @@ async function readManifest(project: string): Promise<Record<string, unknown> | 
 }
 
 /** npm packs only with a name that is text and a version that is set; it checks neither further. */
-function hasNameAndVersion(manifest: Record<string, unknown>): boolean {
+function hasNameAndVersion(manifest: Record<string, unknown>): manifest is Manifest {
   return typeof manifest['name'] === 'string' && manifest['name'] !== '' && Boolean(manifest['version']);
 }
