@@ -293,3 +293,116 @@ test('an ignore file that is a link to a file is followed', async (t) => {
   await symlink(path.join(dir, 'rules.txt'), path.join(dir, '.claude', '.npmignore'));
   assert.deepEqual(await npmExposure(dir, path.join(dir, LOCAL)), LEFT_OUT);
 });
+
+const DEEP = 'a/b/c.json';
+const DEEP_FILES = { a: null, 'a/b': null, [DEEP]: '{}' };
+
+// Each checked with a real `npm pack --dry-run` (npm 11.17). With a files list npm leaves out all
+// but what it lists, and follows it in place of the top folder's ignore files.
+const FILES_LISTS: [what: string, files: unknown, more: Record<string, string | null>, file: string, expected: NpmExposure][] = [
+  ['a folder that is not .claude', ['dist'], { dist: null }, LOCAL, LEFT_OUT],
+  ['a folder that is not there', ['dist'], {}, LOCAL, LEFT_OUT],
+  ['nothing', [], {}, LOCAL, LEFT_OUT],
+  ['null, which is no list', null, {}, LOCAL, PACKED],
+  ['false, which is no list', false, {}, LOCAL, PACKED],
+  ['.claude', ['.claude'], {}, LOCAL, PACKED],
+  ['.claude/', ['.claude/'], {}, LOCAL, PACKED],
+  ['./.claude', ['./.claude'], {}, LOCAL, PACKED],
+  ['/.claude', ['/.claude'], {}, LOCAL, PACKED],
+  ['.claude/*', ['.claude/*'], {}, LOCAL, PACKED],
+  ['.c*, a pattern that lets in the folder but nothing in it', ['.c*'], {}, LOCAL, LEFT_OUT],
+  ['*', ['*'], {}, LOCAL, PACKED],
+  ['*.json', ['*.json'], {}, LOCAL, LEFT_OUT],
+  ['the bare file name', ['settings.local.json'], {}, LOCAL, LEFT_OUT],
+  ['**/ and the file name', ['**/settings.local.json'], {}, LOCAL, PACKED],
+  ['the file', ['.claude/settings.local.json'], {}, LOCAL, PACKED],
+  [
+    'the file, which .claude/.npmignore cannot leave out',
+    ['.claude/settings.local.json'],
+    { '.claude/.npmignore': 'settings.local.json\n' },
+    LOCAL,
+    PACKED,
+  ],
+  [
+    '/ and the file, which .claude/.npmignore cannot leave out either',
+    ['/.claude/settings.local.json'],
+    { '.claude/.npmignore': 'settings.local.json\n' },
+    LOCAL,
+    PACKED,
+  ],
+  ['.claude, whose own .npmignore still leaves the file out', ['.claude'], { '.claude/.npmignore': 'settings.local.json\n' }, LOCAL, LEFT_OUT],
+  ['.claude, with a top .npmignore leaving .claude out, which npm skips', ['.claude'], { '.npmignore': '.claude\n' }, LOCAL, PACKED],
+  [
+    'a folder that is not .claude, with a top .npmignore taking .claude back, which npm skips',
+    ['dist'],
+    { dist: null, '.npmignore': '!.claude\n' },
+    LOCAL,
+    LEFT_OUT,
+  ],
+  ['.claude, then ! and the file', ['.claude', '!.claude/settings.local.json'], {}, LOCAL, LEFT_OUT],
+  ['.claude, then ! and the bare file name', ['.claude', '!settings.local.json'], {}, LOCAL, LEFT_OUT],
+  ['! and the file, then .claude: npm puts a file it finds last', ['!.claude/settings.local.json', '.claude'], {}, LOCAL, LEFT_OUT],
+  ['#.claude, which npm reads as a comment', ['#.claude'], {}, LOCAL, LEFT_OUT],
+  ['" .claude ", whose space after the ! npm keeps', [' .claude '], {}, LOCAL, LEFT_OUT],
+  ['".claude" as text, which npm takes a character at a time', '.claude', {}, LOCAL, LEFT_OUT],
+  ['an empty entry, which is the top folder', [''], {}, LOCAL, PACKED],
+  // Seen only further down than .claude/settings.local.json.
+  ['a file two folders down, then ! and it: npm puts the later file first', [DEEP, `!${DEEP}`], DEEP_FILES, DEEP, PACKED],
+  [
+    "a file two folders down, which its folder's .npmignore can leave out",
+    [DEEP],
+    { ...DEEP_FILES, 'a/b/.npmignore': 'c.json\n' },
+    DEEP,
+    LEFT_OUT,
+  ],
+  ['a/*, which npm reads as a/**', ['a/*'], DEEP_FILES, DEEP, PACKED],
+];
+
+for (const [what, files, more, file, expected] of FILES_LISTS) {
+  test(`what npm would publish, by package.json's files: ${what}`, async (t) => {
+    const dir = await project(t, { 'package.json': packageJson({ files }), ...more });
+    assert.deepEqual(await npmExposure(dir, path.join(dir, file)), expected);
+  });
+}
+
+test('a files entry that names a link is skipped, though it would read as a pattern letting everything in', async (t) => {
+  const dir = await project(t, { 'package.json': packageJson({ files: ['*'] }), dist: null });
+  await symlink(path.join(dir, 'dist'), path.join(dir, '*'));
+  assert.deepEqual(await npmExposure(dir, path.join(dir, LOCAL)), LEFT_OUT);
+});
+
+test("with a files list, the top folder's ignore files are still read", async (t) => {
+  const dir = await project(t, { 'package.json': packageJson({ files: ['dist'] }), '.npmignore': null });
+  await assert.rejects(npmExposure(dir, path.join(dir, LOCAL)), {
+    name: 'NpmCheckError',
+    message: /^\.npmignore could not be read: EISDIR/,
+  });
+});
+
+const NOT_A_LIST = `package.json's "files" is not a list, so npm would fail to pack`;
+const NOT_TEXT = `package.json's "files" has an entry that is not text, so npm would fail to pack`;
+
+// npm fails to pack with each of these.
+const BAD_FILES_LISTS: [what: string, files: unknown, message: string][] = [
+  ['an object', {}, NOT_A_LIST],
+  ['true', true, NOT_A_LIST],
+  ['a list with a number', ['.claude', 1], NOT_TEXT],
+  ['a list with a list', [['.claude']], NOT_TEXT],
+  [
+    'an entry too long for npm to read',
+    ['.claude', 'a'.repeat(65536)],
+    `package.json's "files" has a pattern npm can't read (pattern is too long), so npm would fail to pack`,
+  ],
+  [
+    'an entry too large for npm to match, before the one letting in .claude',
+    ['a'.repeat(65535), '.claude'],
+    `package.json's "files" has a pattern npm can't match, so npm would fail to pack`,
+  ],
+];
+
+for (const [what, files, message] of BAD_FILES_LISTS) {
+  test(`a files list of ${what} can't be checked`, async (t) => {
+    const dir = await project(t, { 'package.json': packageJson({ files }) });
+    await assert.rejects(npmExposure(dir, path.join(dir, LOCAL)), { name: 'NpmCheckError', message });
+  });
+}
