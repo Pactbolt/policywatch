@@ -1,19 +1,20 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { NpmCheckError, npmExposure, type NpmExposure } from '../src/npm.js';
 
 const LOCAL = path.join('.claude', 'settings.local.json');
+const SHARED = path.join('.claude', 'settings.json');
 
-/** A project with .claude/settings.local.json and, at its top, `top`: a file's text, or null for a folder. */
-async function project(t: TestContext, top: Record<string, string | null> = {}): Promise<string> {
+/** A project with .claude/settings.local.json and `files`: each path's text, or null for a folder. */
+async function project(t: TestContext, files: Record<string, string | null> = {}): Promise<string> {
   const dir = await mkdtemp(path.join(tmpdir(), 'policywatch-test-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await mkdir(path.join(dir, '.claude'));
   await writeFile(path.join(dir, LOCAL), '{}');
-  for (const [name, text] of Object.entries(top)) {
+  for (const [name, text] of Object.entries(files)) {
     await (text === null ? mkdir(path.join(dir, name)) : writeFile(path.join(dir, name), text));
   }
   return dir;
@@ -95,5 +96,131 @@ test("a package.json that can't be read can't be checked", { skip: AS_ROOT }, as
   await assert.rejects(npmExposure(dir, path.join(dir, LOCAL)), {
     name: 'NpmCheckError',
     message: /^package\.json could not be read: EACCES/,
+  });
+});
+
+const LEFT_OUT: NpmExposure = { result: 'left out' };
+
+// Each checked with a real `npm pack --dry-run` (npm 11.17), in a package with a name and a version.
+const IGNORED: [what: string, files: Record<string, string | null>, file: string, expected: NpmExposure][] = [
+  ['no ignore files', {}, LOCAL, PACKED],
+  ['.npmignore leaves .claude out', { '.npmignore': '.claude\n' }, LOCAL, LEFT_OUT],
+  ['.npmignore leaves the file out by its path', { '.npmignore': '.claude/settings.local.json\n' }, LOCAL, LEFT_OUT],
+  ['.npmignore leaves the file out by its name, in any folder', { '.npmignore': 'settings.local.json\n' }, LOCAL, LEFT_OUT],
+  ['.npmignore leaves out something else', { '.npmignore': 'node_modules\n' }, LOCAL, PACKED],
+  ['.gitignore leaves .claude out when there is no .npmignore', { '.gitignore': '.claude\n' }, LOCAL, LEFT_OUT],
+  ['an .npmignore without .claude replaces a .gitignore with it', { '.npmignore': 'node_modules\n', '.gitignore': '.claude\n' }, LOCAL, PACKED],
+  ['an empty .npmignore replaces a .gitignore too', { '.npmignore': '', '.gitignore': '.claude\n' }, LOCAL, PACKED],
+  ['.claude/.npmignore leaves the file out', { '.claude/.npmignore': 'settings.local.json\n' }, LOCAL, LEFT_OUT],
+  ['.claude/.gitignore leaves the file out', { '.claude/.gitignore': 'settings.local.json\n' }, LOCAL, LEFT_OUT],
+  [
+    '.claude/.npmignore replaces .claude/.gitignore',
+    { '.claude/.npmignore': 'other.json\n', '.claude/.gitignore': 'settings.local.json\n' },
+    LOCAL,
+    PACKED,
+  ],
+  [
+    '.claude/.npmignore takes back what the top .gitignore leaves out',
+    { '.gitignore': 'settings.local.json\n', '.claude/.npmignore': '!settings.local.json\n' },
+    LOCAL,
+    PACKED,
+  ],
+  [
+    "the top .npmignore doesn't replace .claude/.gitignore",
+    { '.npmignore': 'node_modules\n', '.claude/.gitignore': 'settings.local.json\n' },
+    LOCAL,
+    LEFT_OUT,
+  ],
+  ['.NPMIGNORE in capitals is not read', { '.NPMIGNORE': '.claude\n' }, LOCAL, PACKED],
+  ['.claude/.ignore is not read', { '.claude/.ignore': 'settings.local.json\n' }, LOCAL, PACKED],
+  [
+    '.claude/.npmignore leaves out the local settings file, not the other one',
+    { '.claude/settings.json': '{}', '.claude/.npmignore': 'settings.local.json\n' },
+    SHARED,
+    PACKED,
+  ],
+  // npm never enters a folder that the rules above it leave out, so it reads nothing in it.
+  ['.claude is left out, so a folder named .claude/.npmignore is never read', { '.npmignore': '.claude\n', '.claude/.npmignore': null }, LOCAL, LEFT_OUT],
+];
+
+for (const [what, files, file, expected] of IGNORED) {
+  test(`what npm would publish, by its ignore files: ${what}`, async (t) => {
+    const dir = await project(t, { 'package.json': PACKAGE, ...files });
+    assert.deepEqual(await npmExposure(dir, path.join(dir, file)), expected);
+  });
+}
+
+test("a private package's ignore files are never read", async (t) => {
+  const dir = await project(t, { 'package.json': packageJson({ private: true }), '.npmignore': null });
+  assert.deepEqual(await npmExposure(dir, path.join(dir, LOCAL)), PRIVATE);
+});
+
+// npm fails to pack with each of these.
+const BAD_IGNORE_FILES: [what: string, files: Record<string, string | null>, message: string | RegExp][] = [
+  ['a folder named .npmignore', { '.npmignore': null }, /^\.npmignore could not be read: EISDIR/],
+  ['a folder named .claude/.gitignore', { '.claude/.gitignore': null }, /^\.claude\/\.gitignore could not be read: EISDIR/],
+  [
+    'an .npmignore with a rule too long for npm to read',
+    { '.npmignore': `node_modules\n${'a'.repeat(65537)}\n` },
+    ".npmignore line 2 is a rule npm can't read (pattern is too long), so npm would fail to pack",
+  ],
+];
+
+for (const [what, files, message] of BAD_IGNORE_FILES) {
+  test(`${what} can't be checked`, async (t) => {
+    const dir = await project(t, { 'package.json': PACKAGE, ...files });
+    await assert.rejects(npmExposure(dir, path.join(dir, LOCAL)), { name: 'NpmCheckError', message });
+  });
+}
+
+test("an .npmignore that is a link to nothing can't be checked", async (t) => {
+  const dir = await project(t, { 'package.json': PACKAGE });
+  await symlink(path.join(dir, 'nowhere'), path.join(dir, '.npmignore'));
+  await assert.rejects(npmExposure(dir, path.join(dir, LOCAL)), {
+    name: 'NpmCheckError',
+    message: /^\.npmignore could not be read: ENOENT/,
+  });
+});
+
+test("a .claude/.npmignore that can't be read can't be checked", { skip: AS_ROOT }, async (t) => {
+  const dir = await project(t, { 'package.json': PACKAGE, '.claude/.npmignore': 'settings.local.json\n' });
+  await chmod(path.join(dir, '.claude', '.npmignore'), 0o000);
+  await assert.rejects(npmExposure(dir, path.join(dir, LOCAL)), {
+    name: 'NpmCheckError',
+    message: /^\.claude\/\.npmignore could not be read: EACCES/,
+  });
+});
+
+/** Runs `check` while `folder` can be entered but not listed. */
+async function unlisted(folder: string, check: () => Promise<void>): Promise<void> {
+  await chmod(folder, 0o100);
+  try {
+    await check();
+  } finally {
+    await chmod(folder, 0o700);
+  }
+}
+
+test("a .claude folder that can't be listed can't be checked", { skip: AS_ROOT }, async (t) => {
+  const dir = await project(t, { 'package.json': PACKAGE });
+  await unlisted(path.join(dir, '.claude'), () =>
+    assert.rejects(npmExposure(dir, path.join(dir, LOCAL)), { name: 'NpmCheckError', message: /^Could not list \.claude: EACCES/ }),
+  );
+});
+
+test("a project folder that can't be listed can't be checked", { skip: AS_ROOT }, async (t) => {
+  const dir = await project(t, { 'package.json': PACKAGE });
+  await unlisted(dir, () =>
+    assert.rejects(npmExposure(dir, path.join(dir, LOCAL)), {
+      name: 'NpmCheckError',
+      message: /^Could not list the project's folder: EACCES/,
+    }),
+  );
+});
+
+test("a .claude folder that can't be listed is never listed when .claude is left out", { skip: AS_ROOT }, async (t) => {
+  const dir = await project(t, { 'package.json': PACKAGE, '.npmignore': '.claude\n' });
+  await unlisted(path.join(dir, '.claude'), async () => {
+    assert.deepEqual(await npmExposure(dir, path.join(dir, LOCAL)), LEFT_OUT);
   });
 });
