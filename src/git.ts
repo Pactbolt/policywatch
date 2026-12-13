@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { PolicywatchError } from './baseline.js';
 
@@ -56,21 +56,36 @@ interface GitResult {
 /**
  * Runs git without a shell. The repository's fsmonitor program is turned off,
  * since a repository's own config could make even these commands run it, and
- * messages are in English, so they can be recognised.
+ * messages are in English, so they can be recognised. git is given `input` to
+ * read, if any; otherwise it reads nothing from policywatch, so a git that exits
+ * at once, as it does where there's no repository, has no pipe to break.
  */
-function runGit(cwd: string, env: NodeJS.ProcessEnv, args: string[], input = ''): Promise<GitResult> {
+function runGit(cwd: string, env: NodeJS.ProcessEnv, args: string[], input?: string): Promise<GitResult> {
   return new Promise((resolve, reject) => {
-    const options = { cwd, env: { ...env, LC_ALL: 'C' }, encoding: 'utf8' as const };
-    const child = execFile('git', ['-c', 'core.fsmonitor=false', ...args], options, (error, stdout, stderr) => {
-      if (error === null) {
-        resolve({ code: 0, stdout, stderr });
-      } else if (typeof error.code === 'number') {
-        resolve({ code: error.code, stdout, stderr });
+    const child = spawn('git', ['-c', 'core.fsmonitor=false', ...args], {
+      cwd,
+      env: { ...env, LC_ALL: 'C' },
+      stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+    });
+    const output = { stdout: '', stderr: '' };
+    child.stdout?.setEncoding('utf8').on('data', (chunk: string) => (output.stdout += chunk));
+    child.stderr?.setEncoding('utf8').on('data', (chunk: string) => (output.stderr += chunk));
+    child.on('error', (error) => reject(new GitCheckError(`Could not run git: ${error.message}`, { cause: error })));
+    child.on('close', (code, signal) => {
+      if (code === null) {
+        reject(new GitCheckError(`git was stopped by ${signal}`));
       } else {
-        reject(new GitCheckError(`Could not run git: ${error.message}`, { cause: error }));
+        resolve({ code, ...output });
       }
     });
-    child.stdin?.end(input);
+    child.stdin
+      ?.on('error', (error: NodeJS.ErrnoException) => {
+        // git can exit before reading its input, but only by failing, and then its exit code and message say why.
+        if (error.code !== 'EPIPE') {
+          reject(new GitCheckError(`Could not give git its input: ${error.message}`, { cause: error }));
+        }
+      })
+      .end(input);
   });
 }
 

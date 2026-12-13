@@ -1,7 +1,7 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { access, chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { gitExposure } from '../src/git.js';
@@ -22,6 +22,16 @@ function isolatedEnv(root: string): NodeJS.ProcessEnv {
     GIT_CONFIG_GLOBAL: path.join(home, 'gitconfig'),
     GIT_CONFIG_NOSYSTEM: '1',
   };
+}
+
+/** An isolated environment whose git is a shell script running `script`. */
+async function fakeGitEnv(root: string, script: string): Promise<NodeJS.ProcessEnv> {
+  const bin = path.join(root, 'bin');
+  await mkdir(bin);
+  const git = path.join(bin, 'git');
+  await writeFile(git, `#!/bin/sh\n${script}\n`);
+  await chmod(git, 0o755);
+  return { ...isolatedEnv(root), PATH: `${bin}${path.delimiter}${process.env.PATH ?? ''}` };
 }
 
 /** A repository with a project in a subfolder, and that project's settings file. */
@@ -144,6 +154,31 @@ test('git that cannot be run is an error, not an answer', async (t) => {
     name: 'GitCheckError',
     message: /^Could not run git: /,
   });
+});
+
+test('git stopped by a signal is an error, not an answer', async (t) => {
+  const root = await tempDir(t);
+  const env = await fakeGitEnv(root, 'kill -KILL $$');
+  await assert.rejects(gitExposure(path.join(root, 'settings.local.json'), env), {
+    name: 'GitCheckError',
+    message: 'git was stopped by SIGKILL',
+  });
+});
+
+test('only git check-ignore, which reads the file name, is given input to read', async (t) => {
+  // A git given input can exit before reading it, as git does at once where there's no repository.
+  // Writing to it then failed with EPIPE, which nothing caught, and policywatch crashed.
+  const root = await tempDir(t);
+  const log = path.join(root, 'git.log');
+  const env = await fakeGitEnv(root, [
+    // Logs each command and whether it was given input, and answers as a repository whose
+    // untracked .gitignore ignores the file.
+    'if [ -S /dev/stdin ] || [ -p /dev/stdin ]; then given=input; else given=none; fi',
+    `echo "$3 $given" >> '${log}'`,
+    `if [ "$3" = check-ignore ]; then cat > /dev/null; printf '%s\\0' .gitignore 1 settings.local.json settings.local.json; fi`,
+  ].join('\n'));
+  await gitExposure(path.join(root, 'settings.local.json'), env);
+  assert.deepEqual((await readFile(log, 'utf8')).split('\n'), ['ls-files none', 'check-ignore input', 'ls-files none', '']);
 });
 
 test("git failing for another reason is an error with git's message, not a missing repository", async (t) => {
