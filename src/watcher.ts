@@ -354,6 +354,10 @@ export async function watchProject(projectDir: string, stateDir: string): Promis
   const watcher = watch([baseline.projectDir, baselinesDir], {
     ignoreInitial: true,
     depth: 1,
+    // Polling compares each path with how it was when watching began. Native watching on macOS
+    // shares one FSEvents stream that restarts as each folder is added and misses what changes
+    // before it is running again, even after "Settings match" is printed.
+    backend: 'polling',
     ignored: (candidate: string) => !watched.has(candidate),
   });
   await once(watcher, 'ready');
