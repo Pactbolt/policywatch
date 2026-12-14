@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { GitExposure } from '../src/git.js';
-import type { FileScan, GitAnswer } from '../src/scan.js';
+import type { DockerAnswer, FileScan, GitAnswer, NpmAnswer } from '../src/scan.js';
 import { formatScan, scanFailed } from '../src/scanReport.js';
 import type { SecretFinding } from '../src/settingsSecrets.js';
 
@@ -105,12 +105,12 @@ function checked(file: string, shared: boolean, git: GitAnswer, secrets: boolean
   return { file, shared, result: 'checked', findings: secrets ? [DB_FINDING] : [], git, ...NOT_BUILT };
 }
 
-/** What the report says of a checked file, then git's line under it, if any. */
-function report(file: string, secrets: boolean, gitLine: string | undefined): string {
+/** What the report says of a checked file, then the line under it, if any. */
+function report(file: string, secrets: boolean, under: string | undefined): string {
   const lines = secrets
     ? [`✖ Possible secrets in ${file}:`, `- Entry "DB_PASSWORD" in 'env': credential assignment`]
     : [`✔ No secrets found in ${file}`];
-  return [...lines, ...(gitLine === undefined ? [] : [`  ${gitLine}`])].join('\n');
+  return [...lines, ...(under === undefined ? [] : [`  ${under}`])].join('\n');
 }
 
 const LEAKED = 'Tracked by git, so a push sends it. If it has been pushed, treat these secrets as leaked.';
@@ -184,7 +184,105 @@ test("when git couldn't answer, the file says why, escaped and each line kept, s
   );
 });
 
+type Built = { docker?: DockerAnswer; npm?: NpmAnswer };
+
+/** A checked file in no repository, holding a possible secret when `secrets`, with Docker's and npm's `answers`. */
+function built(file: string, shared: boolean, answers: Built, secrets: boolean): FileScan {
+  return { file, shared, result: 'checked', findings: secrets ? [DB_FINDING] : [], git: 'no repository', ...NOT_BUILT, ...answers };
+}
+
+const sent = (...ignoreFiles: string[]): DockerAnswer => ({ result: 'sent', ignoreFiles });
+const PACKED: NpmAnswer = { result: 'packed' };
+const IN_CONTEXT = "In the Docker build context, as .dockerignore doesn't leave it out.";
+const PACKED_LINE = "Packed by npm, so 'npm publish' would publish it.";
+const NPM_FIX = `Leave it out with .npmignore or package.json's "files".`;
+
+// What a Docker build or npm would do with the local file, and the line under it, secrets or not.
+const LOCAL_BUILD_LINES: [what: string, answers: Built, line: string | undefined][] = [
+  ['sent by builds using .dockerignore', { docker: sent('.dockerignore') }, `${IN_CONTEXT} Add it there.`],
+  [
+    'sent by builds using either of two ignore files',
+    { docker: sent('.dockerignore', 'app.Dockerfile.dockerignore') },
+    "In the Docker build context, as .dockerignore and app.Dockerfile.dockerignore don't leave it out. Add it to each.",
+  ],
+  [
+    'sent by builds using any of three ignore files',
+    { docker: sent('a.Dockerfile.dockerignore', 'b.Dockerfile.dockerignore', '.dockerignore') },
+    "In the Docker build context, as a.Dockerfile.dockerignore, b.Dockerfile.dockerignore and .dockerignore don't leave it out. Add it to each.",
+  ],
+  ['left out of Docker builds', { docker: { result: 'left out' } }, undefined],
+  ['packed by npm', { npm: PACKED }, `${PACKED_LINE} ${NPM_FIX}`],
+  ['left out by npm', { npm: { result: 'left out' } }, undefined],
+  ['in a private package', { npm: { result: 'private' } }, undefined],
+  ['in a package with no name or version', { npm: { result: 'no name or version' } }, undefined],
+];
+
+for (const [what, answers, line] of LOCAL_BUILD_LINES) {
+  test(`the local settings file, ${what}, has ${line === undefined ? 'no line for it' : 'a line for it, secrets or not'}`, () => {
+    assert.equal(formatScan([built(LOCAL, false, answers, false)]), report(LOCAL, false, line));
+    assert.equal(formatScan([built(LOCAL, false, answers, true)]), report(LOCAL, true, line));
+  });
+}
+
+// What a Docker build or npm would do with the shared file, and the line under it when it holds possible secrets.
+const SHARED_BUILD_LINES: [what: string, answers: Built, withSecrets: string | undefined][] = [
+  ['sent by builds using .dockerignore', { docker: sent('.dockerignore') }, IN_CONTEXT],
+  ['packed by npm', { npm: PACKED }, PACKED_LINE],
+  ['left out of Docker builds', { docker: { result: 'left out' } }, undefined],
+  ['left out by npm', { npm: { result: 'left out' } }, undefined],
+];
+
+for (const [what, answers, withSecrets] of SHARED_BUILD_LINES) {
+  test(`the shared settings file, ${what}, has ${withSecrets === undefined ? 'no line for it' : 'a line for it only with possible secrets'}`, () => {
+    assert.equal(formatScan([built(SHARED, true, answers, false)]), report(SHARED, false, undefined));
+    assert.equal(formatScan([built(SHARED, true, answers, true)]), report(SHARED, true, withSecrets));
+    assert.equal(
+      formatScan([{ file: SHARED, shared: true, result: 'unchecked', reason: 'not valid JSON', git: 'no repository', ...NOT_BUILT, ...answers }]),
+      `⚠ Could not check ${SHARED}: not valid JSON`,
+    );
+  });
+}
+
+test("an unchecked local file has git's, Docker's and npm's lines in that order, after its reason", () => {
+  const scan: FileScan = { file: LOCAL, shared: false, result: 'unchecked', reason: 'not valid JSON', git: 'not ignored', docker: sent('.dockerignore'), npm: PACKED };
+  assert.equal(
+    formatScan([scan]),
+    [
+      `⚠ Could not check ${LOCAL}: not valid JSON`,
+      `  ${NOT_IGNORED} ${ADD_TO_GITIGNORE}`,
+      `  ${IN_CONTEXT} Add it there.`,
+      `  ${PACKED_LINE} ${NPM_FIX}`,
+    ].join('\n'),
+  );
+});
+
+test("an ignore file's name is escaped in Docker's line", () => {
+  assert.equal(
+    formatScan([built(LOCAL, false, { docker: sent('x\u{1b}[2J.Dockerfile.dockerignore') }, false)]),
+    report(LOCAL, false, "In the Docker build context, as x\\u001b[2J.Dockerfile.dockerignore doesn't leave it out. Add it there."),
+  );
+});
+
+test("when Docker's or npm's answer is unknown, the file says why, escaped and each line kept, shared or not", () => {
+  const text = formatScan([
+    built(LOCAL, false, { docker: { error: '.dockerignore could not be read: \u{1b}[2J\nsecond line' }, npm: { error: 'package.json is not valid JSON, so npm would fail to pack' } }, false),
+    built(SHARED, true, { npm: { error: 'Could not list .claude: EACCES' } }, false),
+  ]);
+  assert.equal(
+    text,
+    [
+      `✔ No secrets found in ${LOCAL}`,
+      "  ⚠ Couldn't tell whether Docker sends it: .dockerignore could not be read: \\u001b[2J",
+      '  second line',
+      "  ⚠ Couldn't tell whether npm packs it: package.json is not valid JSON, so npm would fail to pack",
+      `✔ No secrets found in ${SHARED}`,
+      "  ⚠ Couldn't tell whether npm packs it: Could not list .claude: EACCES",
+    ].join('\n'),
+  );
+});
+
 const GIT_FAILED = { error: 'Could not run git: spawn git ENOENT' };
+const UNKNOWN = { error: 'package.json is not valid JSON, so npm would fail to pack' };
 
 const FAILS: [what: string, scan: FileScan, fails: boolean][] = [
   ['a missing file', { file: LOCAL, shared: false, result: 'missing' }, false],
@@ -199,6 +297,10 @@ const FAILS: [what: string, scan: FileScan, fails: boolean][] = [
   ],
   ["a clean local file git couldn't answer about", checked(LOCAL, false, GIT_FAILED, false), true],
   ["a clean shared file git couldn't answer about", checked(SHARED, true, GIT_FAILED, false), true],
+  ['a clean local file a Docker build would send', built(LOCAL, false, { docker: sent('.dockerignore') }, false), false],
+  ['a clean local file npm would pack', built(LOCAL, false, { npm: PACKED }, false), false],
+  ["a clean local file whose Docker answer is unknown", built(LOCAL, false, { docker: UNKNOWN }, false), true],
+  ["a clean shared file whose npm answer is unknown", built(SHARED, true, { npm: UNKNOWN }, false), true],
 ];
 
 for (const [what, scan, fails] of FAILS) {
