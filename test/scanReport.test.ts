@@ -12,8 +12,11 @@ const GITHUB_TOKEN = ['gh', 'p_', 'notarealtoken00000000'].join('');
 const LOCAL = '/projects/demo/.claude/settings.local.json';
 const SHARED = '/projects/demo/.claude/settings.json';
 
-// A file in no repository, so git has nothing to add to the report.
-const NO_GIT = { shared: false, git: 'no repository' } as const;
+// A project with no Docker build and no npm package, so neither has anything to add to the report.
+const NOT_BUILT = { docker: { result: 'no docker' }, npm: { result: 'no package' } } as const;
+
+// A file in no repository, so git has nothing to add to the report either.
+const NO_GIT = { shared: false, git: 'no repository', ...NOT_BUILT } as const;
 
 test('a file with no secrets says so', () => {
   assert.equal(formatScan([{ file: LOCAL, ...NO_GIT, result: 'checked', findings: [] }]), `✔ No secrets found in ${LOCAL}`);
@@ -99,7 +102,7 @@ const DB_FINDING: SecretFinding = { field: 'env', name: 'DB_PASSWORD', kinds: ['
 
 /** A checked file, holding a possible secret when `secrets`. */
 function checked(file: string, shared: boolean, git: GitAnswer, secrets: boolean): FileScan {
-  return { file, shared, result: 'checked', findings: secrets ? [DB_FINDING] : [], git };
+  return { file, shared, result: 'checked', findings: secrets ? [DB_FINDING] : [], git, ...NOT_BUILT };
 }
 
 /** What the report says of a checked file, then git's line under it, if any. */
@@ -145,7 +148,7 @@ for (const [git, withSecrets] of SHARED_GIT_LINES) {
     assert.equal(formatScan([checked(SHARED, true, git, false)]), report(SHARED, false, undefined));
     assert.equal(formatScan([checked(SHARED, true, git, true)]), report(SHARED, true, withSecrets));
     assert.equal(
-      formatScan([{ file: SHARED, shared: true, result: 'unchecked', reason: 'not valid JSON', git }]),
+      formatScan([{ file: SHARED, shared: true, result: 'unchecked', reason: 'not valid JSON', git, ...NOT_BUILT }]),
       `⚠ Could not check ${SHARED}: not valid JSON`,
     );
   });
@@ -154,7 +157,7 @@ for (const [git, withSecrets] of SHARED_GIT_LINES) {
 test("git's line comes after every line of a reason, and doesn't call an unchecked file's secrets leaked", () => {
   const reason = 'not a valid Claude Code settings file:\n✖ Invalid input: expected record, received array\n  → at env';
   assert.equal(
-    formatScan([{ file: LOCAL, shared: false, result: 'unchecked', reason, git: 'tracked' }]),
+    formatScan([{ file: LOCAL, shared: false, result: 'unchecked', reason, git: 'tracked', ...NOT_BUILT }]),
     [
       `⚠ Could not check ${LOCAL}: not a valid Claude Code settings file:`,
       '✖ Invalid input: expected record, received array',
@@ -189,7 +192,11 @@ const FAILS: [what: string, scan: FileScan, fails: boolean][] = [
   ['a clean local file that git tracks', checked(LOCAL, false, 'tracked', false), false],
   ["a clean shared file that git doesn't ignore", checked(SHARED, true, 'not ignored', false), false],
   ['a possible secret in an ignored file', checked(LOCAL, false, 'ignored by the repository', true), true],
-  ['an ignored file that could not be checked', { file: LOCAL, shared: false, result: 'unchecked', reason: 'not valid JSON', git: 'ignored by the repository' }, true],
+  [
+    'an ignored file that could not be checked',
+    { file: LOCAL, shared: false, result: 'unchecked', reason: 'not valid JSON', git: 'ignored by the repository', ...NOT_BUILT },
+    true,
+  ],
   ["a clean local file git couldn't answer about", checked(LOCAL, false, GIT_FAILED, false), true],
   ["a clean shared file git couldn't answer about", checked(SHARED, true, GIT_FAILED, false), true],
 ];

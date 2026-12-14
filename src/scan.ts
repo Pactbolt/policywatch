@@ -2,7 +2,9 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { isMissingFile, messageOf } from './baseline.js';
+import { DockerCheckError, dockerExposure, type DockerExposure } from './docker.js';
 import { GitCheckError, gitExposure, type GitExposure } from './git.js';
+import { NpmCheckError, npmExposure, type NpmExposure } from './npm.js';
 import { findSecrets, type SecretFinding } from './settingsSecrets.js';
 import { SettingsSchema } from './types.js';
 
@@ -22,15 +24,21 @@ const ScannedSettingsSchema = SettingsSchema.extend({ env: z.record(z.string(), 
 /** What git says about a file: how it could leave this machine, or why git couldn't say. */
 export type GitAnswer = GitExposure | { error: string };
 
+/** Whether a Docker build of the project would send a file, or why that couldn't be told. */
+export type DockerAnswer = DockerExposure | { error: string };
+
+/** Whether npm would publish a file in the project's package, or why that couldn't be told. */
+export type NpmAnswer = NpmExposure | { error: string };
+
 /**
- * What the scan made of one file, and, for a file that exists, what git says
- * about it. `shared` is whether Claude Code means it to be committed. Never any
- * of the file's text.
+ * What the scan made of one file, and, for a file that exists, what git, a
+ * Docker build and npm would do with it. `shared` is whether Claude Code means
+ * it to be committed. Never any of the file's text.
  */
 export type FileScan =
   | { file: string; shared: boolean; result: 'missing' }
-  | { file: string; shared: boolean; result: 'unchecked'; reason: string; git: GitAnswer }
-  | { file: string; shared: boolean; result: 'checked'; findings: SecretFinding[]; git: GitAnswer };
+  | { file: string; shared: boolean; result: 'unchecked'; reason: string; git: GitAnswer; docker: DockerAnswer; npm: NpmAnswer }
+  | { file: string; shared: boolean; result: 'checked'; findings: SecretFinding[]; git: GitAnswer; docker: DockerAnswer; npm: NpmAnswer };
 
 /** What reading a file for secrets found. */
 type SecretsRead =
@@ -38,25 +46,34 @@ type SecretsRead =
   | { result: 'unchecked'; reason: string }
   | { result: 'checked'; findings: SecretFinding[] };
 
-/** Checks each of the project's settings files for secrets, and asks git about each, in a fixed order. */
+/**
+ * Checks each of the project's settings files for secrets, and asks git, Docker's ignore files and
+ * npm's rules about each, in a fixed order.
+ */
 export async function scanSettings(project: string, env: NodeJS.ProcessEnv = process.env): Promise<FileScan[]> {
-  return Promise.all(SOURCES.map((source) => scanSource(path.join(project, source.name), source.shared, env)));
+  return Promise.all(SOURCES.map((source) => scanSource(project, source.name, source.shared, env)));
 }
 
-async function scanSource(file: string, shared: boolean, env: NodeJS.ProcessEnv): Promise<FileScan> {
+async function scanSource(project: string, name: string, shared: boolean, env: NodeJS.ProcessEnv): Promise<FileScan> {
+  const file = path.join(project, name);
   const read = await readSecrets(file);
   if (read.result === 'missing') {
     return { file, shared, ...read };
   }
-  return { file, shared, ...read, git: await askGit(file, env) };
+  const [git, docker, npm] = await Promise.all([
+    answerOrWhy(() => gitExposure(file, env), GitCheckError),
+    answerOrWhy(() => dockerExposure(project, file), DockerCheckError),
+    answerOrWhy(() => npmExposure(project, file), NpmCheckError),
+  ]);
+  return { file, shared, ...read, git, docker, npm };
 }
 
-/** What git says about `file`. When git can't say, why, so the rest of the scan still stands. */
-async function askGit(file: string, env: NodeJS.ProcessEnv): Promise<GitAnswer> {
+/** What `ask` answers. When it can't say, with an error of `kind`, why, so the rest of the scan still stands. */
+async function answerOrWhy<T>(ask: () => Promise<T>, kind: new (...args: never[]) => Error): Promise<T | { error: string }> {
   try {
-    return await gitExposure(file, env);
+    return await ask();
   } catch (error) {
-    if (error instanceof GitCheckError) {
+    if (error instanceof kind) {
       return { error: error.message };
     }
     throw error;
