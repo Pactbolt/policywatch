@@ -1551,3 +1551,45 @@ test("scan exits 1 when it can't ask git about a file, and says why under it", a
   );
   assert.equal(scan.stderr, '');
 });
+
+test('scan says under the local file that a Docker build would send it and npm would publish it, runs neither, and exits 0', async (t) => {
+  const home = await tempDir(t);
+  const { project, local, shared } = await scanProject(t, { 'settings.local.json': SETTINGS });
+  await writeFile(path.join(project, 'Dockerfile'), 'FROM scratch\n');
+  // A script npm would run on packing, which would leave a file behind.
+  const scripts = { prepack: "node -e \"require('fs').writeFileSync('npm-ran', '')\"" };
+  await writeFile(path.join(project, 'package.json'), JSON.stringify({ name: 'probe', version: '1.0.0', scripts }));
+  const scan = runCli(['scan'], { cwd: project, home });
+  assert.equal(scan.status, 0, scan.stderr);
+  assert.equal(
+    scan.stdout,
+    [
+      `✔ No secrets found in ${local}`,
+      "  In the Docker build context, as .dockerignore doesn't leave it out. Add it there.",
+      `  Packed by npm, so 'npm publish' would publish it. Leave it out with .npmignore or package.json's "files".`,
+      `No file at ${shared}`,
+      '',
+    ].join('\n'),
+  );
+  assert.equal(scan.stderr, '');
+  assert.deepEqual((await readdir(project)).sort(), ['.claude', 'Dockerfile', 'package.json']);
+  assert.deepEqual(await readdir(home), []);
+});
+
+test("scan exits 1 when it can't tell what a Docker build would send, and says why under the file", async (t) => {
+  const { project, local, shared } = await scanProject(t, { 'settings.local.json': SETTINGS });
+  await writeFile(path.join(project, 'Dockerfile'), 'FROM scratch\n');
+  await writeFile(path.join(project, '.dockerignore'), '!\n');
+  const scan = runCli(['scan'], { cwd: project, home: await tempDir(t) });
+  assert.equal(scan.status, 1, scan.stderr);
+  assert.equal(
+    scan.stdout,
+    [
+      `✔ No secrets found in ${local}`,
+      "  ⚠ Couldn't tell whether Docker sends it: .dockerignore line 1 is not a pattern Docker accepts, so Docker would refuse to build",
+      `No file at ${shared}`,
+      '',
+    ].join('\n'),
+  );
+  assert.equal(scan.stderr, '');
+});

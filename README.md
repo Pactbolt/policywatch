@@ -13,7 +13,8 @@ or a hook or script edits the file. policywatch keeps track of those rules for y
 - **History:** `policywatch history` shows each change to the rules that policywatch has seen, and
   when it happened, from a hash-chained log.
 - **Scan:** `policywatch scan` finds passwords and tokens saved in your settings files without
-  printing them, and warns you when git could carry a file off your machine.
+  printing them, and warns you when git, a Docker build or `npm publish` could carry a file off
+  your machine.
 
 Everything runs on your machine, with no network requests and no telemetry: see [Privacy](#privacy).
 
@@ -190,6 +191,7 @@ policywatch scan
 - Rule 4 in 'allow': credential assignment
 - Entry "ANTHROPIC_API_KEY" in 'env': known token prefix, credential assignment
   Tracked by git, so a push sends it. If it has been pushed, treat these secrets as leaked.
+  In the Docker build context, as .dockerignore doesn't leave it out. Add it there.
 ✔ No secrets found in /path/to/project/.claude/settings.json
 ```
 
@@ -206,6 +208,26 @@ doesn't ignore it, or ignores it only through this machine's own git settings (s
 ignore file) rather than the repository's `.gitignore`. `settings.json` is meant to be shared, so
 the scan says so only when that file holds possible secrets. What git says doesn't change the exit
 code, but if git can't answer about a file, the scan exits 1, since it can't vouch for that file.
+
+It also checks whether a Docker build of the project's top folder would send each file to the
+builder, and whether `npm publish` would put it in the package, and says so by the same rule. For
+Docker it follows `.dockerignore`, and the ignore file of any Dockerfile at the top that has its own
+(such as `app.Dockerfile.dockerignore`), which builds with that Dockerfile use instead. For npm it
+follows `package.json` (`private`, `files`, `main`, `bin`, `browser` and `directories.bin`) and the
+`.npmignore` and `.gitignore` files npm reads, as npm 11 does. It never runs Docker or npm, so none
+of the project's scripts run. If it can't tell, for example because an ignore file has a line Docker
+or npm would refuse, `package.json` isn't valid JSON, or a `.dockerignore` pattern uses something
+policywatch doesn't follow, it says why under the file and exits 1.
+
+What these checks don't cover:
+
+- **Docker:** only a build of the project's top folder, and only when there is a Dockerfile, a
+  compose file or a `.dockerignore` at the top. A Dockerfile kept elsewhere may have its own ignore
+  file next to it, which policywatch doesn't look for. It tells whether a build sends the file to the
+  builder, not whether a Dockerfile copies it into an image.
+- **npm:** only `npm publish` from the project's top folder, without workspaces. It reads npm's
+  ignore files only in the folders on the way to each settings file, though npm stops at a broken
+  one anywhere.
 
 It is a quick check, not a guarantee: it can miss a secret, and flag something that isn't one. If it
 finds a real secret, remove it from the file. If the file has ever left this machine (committed,
@@ -262,15 +284,23 @@ policywatch runs 100% locally. It has zero network requests, zero telemetry, and
 source code. It only watches Claude's configuration files.
 
 To be precise: the only files it opens are `.claude/settings.local.json`, `.claude/settings.json`
-(read only by `policywatch scan`), and its own baselines, history logs and lock files in
-`~/.policywatch/`. To notice the `.claude` folder being deleted and
-recreated, it also watches your project folder's top-level entries for changes, but it never opens
-them.
+(read only by `policywatch scan`), the Docker and npm files below (also read only by the scan), and
+its own baselines, history logs and lock files in `~/.policywatch/`. To notice the `.claude` folder
+being deleted and recreated, it also watches your project folder's top-level entries for changes,
+but it never opens them.
 
 `policywatch scan` also runs `git` on this machine, to ask whether each settings file is tracked or
 ignored. Git reads the repository's list of tracked files, its ignore files and your git config, but
 not your source code. policywatch turns off the repository's `core.fsmonitor` setting, which could
 otherwise make git start another program.
+
+To tell what a Docker build or `npm publish` would take, the scan reads `package.json`,
+`.dockerignore` and the ignore files of Dockerfiles at the project's top, and `.npmignore` and
+`.gitignore` at the top and in `.claude`. To find them, it lists the names in the project's top
+folder and in `.claude`, and checks whether each entry in `package.json`'s `files` is a file or a
+folder. When `package.json` names a `directories.bin` folder and no `bin`, it lists the names in that
+folder and every folder under it, as npm does. It never opens a Dockerfile or any other file, and
+never runs Docker or npm.
 
 The history log keeps every set of permissions policywatch saves, restores or finds, with no expiry. Nothing
 else from your settings file, such as `env`, is ever written to it. But permission rules can hold
