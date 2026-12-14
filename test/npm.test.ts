@@ -527,3 +527,84 @@ for (const [what, fields, more, message] of BAD_NAMED_FILES) {
     await assert.rejects(npmExposure(dir, path.join(dir, LOCAL)), { name: 'NpmCheckError', message });
   });
 }
+
+const binIn = (folder: unknown): Record<string, unknown> => ({ directories: { bin: folder } });
+const DOT_IN_SUB = { '.npmignore': 'sub\n', 'dist/sub': null, 'dist/sub/.y.js': 'x' };
+
+// Each checked with a real `npm pack --dry-run` (npm 11.17). With no bin, npm makes one of all
+// that glob's `**` finds in the folder directories.bin names, and lets each in as bin.
+const BIN_FOLDERS: [what: string, fields: Record<string, unknown>, more: Record<string, string | null>, file: string, expected: NpmExposure][] = [
+  ['.claude', binIn('.claude'), CLAUDE_LEFT_OUT, LOCAL, PACKED],
+  ['./.claude', binIn('./.claude'), CLAUDE_LEFT_OUT, LOCAL, PACKED],
+  ['.claude/, whose / npm keeps', binIn('.claude/'), CLAUDE_LEFT_OUT, LOCAL, PACKED],
+  ['dist/../.claude', binIn('dist/../.claude'), CLAUDE_LEFT_OUT, LOCAL, PACKED],
+  ['.claude, with bin empty', { ...binIn('.claude'), bin: '' }, CLAUDE_LEFT_OUT, LOCAL, PACKED],
+  ['.claude, with bin set, which npm follows instead', { ...binIn('.claude'), bin: { x: 'dist/index.js' } }, CLAUDE_LEFT_OUT, LOCAL, LEFT_OUT],
+  ['.claude, with bin true, which npm follows instead and drops', { ...binIn('.claude'), bin: true }, CLAUDE_LEFT_OUT, LOCAL, LEFT_OUT],
+  ['a number, with bin set, so npm never reads it', { ...binIn(1), bin: { x: 'dist/index.js' } }, CLAUDE_LEFT_OUT, LOCAL, LEFT_OUT],
+  ['empty', binIn(''), CLAUDE_LEFT_OUT, LOCAL, LEFT_OUT],
+  ['.claude as directories itself, not its bin', { directories: '.claude' }, CLAUDE_LEFT_OUT, LOCAL, LEFT_OUT],
+  ['null as directories', { directories: null }, CLAUDE_LEFT_OUT, LOCAL, LEFT_OUT],
+  ['a folder that is not there', binIn('nope'), CLAUDE_LEFT_OUT, LOCAL, LEFT_OUT],
+  ['the top, where glob skips .claude as it starts with .', binIn('.'), CLAUDE_LEFT_OUT, LOCAL, LEFT_OUT],
+  ['.claude, which .claude/.npmignore still leaves out', binIn('.claude'), { '.claude/.npmignore': 'settings.local.json\n' }, LOCAL, LEFT_OUT],
+  [
+    '?claude, a folder whose name npm reads as a pattern',
+    binIn('?claude'),
+    { ...CLAUDE_LEFT_OUT, '?claude': null, '?claude/settings.local.json': '{}' },
+    LOCAL,
+    PACKED,
+  ],
+  ['dist, where glob finds a folder, letting in a file in it starting with .', binIn('dist'), DOT_IN_SUB, 'dist/sub/.y.js', PACKED],
+  ['nothing, the same project without it', {}, DOT_IN_SUB, 'dist/sub/.y.js', LEFT_OUT],
+  [
+    'dist, where glob finds a file a folder down named with a :, which npm turns into /',
+    binIn('dist'),
+    { '.npmignore': '.b\n', 'dist/n': null, 'dist/n/q': null, 'dist/n/q/.b': 'x', 'dist/n/q:.b': 'x' },
+    'dist/n/q/.b',
+    PACKED,
+  ],
+];
+
+for (const [what, fields, more, file, expected] of BIN_FOLDERS) {
+  test(`what npm would publish, by package.json's directories.bin: ${what}`, async (t) => {
+    const dir = await project(t, { 'package.json': packageJson(fields), dist: null, 'dist/index.js': 'x', ...more });
+    assert.deepEqual(await npmExposure(dir, path.join(dir, file)), expected);
+  });
+}
+
+test('directories.bin naming a link to .claude lets in nothing, as npm never walks into a link', async (t) => {
+  const dir = await project(t, { 'package.json': packageJson(binIn('link')), ...CLAUDE_LEFT_OUT });
+  await symlink(path.join(dir, '.claude'), path.join(dir, 'link'));
+  assert.deepEqual(await npmExposure(dir, path.join(dir, LOCAL)), LEFT_OUT);
+});
+
+test('a link in the directories.bin folder is not walked into, as glob does not', async (t) => {
+  const dir = await project(t, {
+    'package.json': packageJson(binIn('dist')),
+    '.npmignore': 'y.js\n',
+    dist: null,
+    'dist/.a': null,
+    'dist/.a/y.js': 'x',
+    other: null,
+    'other/y.js': 'x',
+  });
+  // Walked into, it would let in dist/??/y.js, which dist/.a/y.js matches.
+  await symlink(path.join(dir, 'other'), path.join(dir, 'dist', '??'));
+  assert.deepEqual(await npmExposure(dir, path.join(dir, 'dist', '.a', 'y.js')), LEFT_OUT);
+});
+
+test("a directories.bin folder that can't be listed is taken as empty, as glob takes it", { skip: AS_ROOT }, async (t) => {
+  const dir = await project(t, { 'package.json': packageJson(binIn('locked')), locked: null, '.npmignore': 'locked\n.claude\n' });
+  await unlisted(path.join(dir, 'locked'), async () => {
+    assert.deepEqual(await npmExposure(dir, path.join(dir, LOCAL)), LEFT_OUT);
+  });
+});
+
+test("a directories.bin that is not text can't be checked", async (t) => {
+  const dir = await project(t, { 'package.json': packageJson(binIn(1)) });
+  await assert.rejects(npmExposure(dir, path.join(dir, LOCAL)), {
+    name: 'NpmCheckError',
+    message: `package.json's "directories.bin" is not text, so npm would fail to pack`,
+  });
+});

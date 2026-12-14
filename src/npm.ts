@@ -63,7 +63,7 @@ export async function npmExposure(project: string, file: string): Promise<NpmExp
   // Where each rule is from, to name it if npm can't match the rule.
   const sources = new Map<NpmignoreRule, RuleSource>();
   const list = filesRules(project, manifest['files'], sources);
-  const named = namedRules(manifest, sources);
+  const named = namedRules(project, manifest, sources);
   // Called only for the folders the rules let npm into, so as npm it reads nothing in the others.
   const rulesIn = (folder: string): NpmignoreRule[] => {
     if (folder !== '' && listed.get(folder)?.isDirectory() !== true) {
@@ -134,18 +134,58 @@ function filesRules(project: string, files: unknown, sources: Map<NpmignoreRule,
 
 /**
  * The rules npm adds at the top, after all others there, to let in what package.json's browser,
- * main and bin name: browser and main as written, bin as npm tidies it first.
+ * main and bin name: browser and main as written, bin as npm tidies it first. With no bin, npm
+ * makes one of the folder directories.bin names.
  */
-function namedRules(manifest: Manifest, sources: Map<NpmignoreRule, RuleSource>): NpmignoreRule[] {
+function namedRules(project: string, manifest: Manifest, sources: Map<NpmignoreRule, RuleSource>): NpmignoreRule[] {
+  const directories = manifest['directories'];
+  const binFolder = typeof directories === 'object' && directories !== null ? (directories as Record<string, unknown>)['bin'] : undefined;
+  const [field, targets] =
+    binFolder && !manifest['bin']
+      ? ['directories.bin', binsInFolder(project, binFolder)]
+      : ['bin', binTargets(manifest['bin'], manifest.name)];
   return [
     ...compileRules('browser', asWritten('browser', manifest['browser']), sources),
     ...compileRules('main', asWritten('main', manifest['main']), sources),
     ...compileRules(
-      'bin',
-      binTargets(manifest['bin'], manifest.name).map((target) => `!/${target}`),
+      field,
+      targets.map((target) => `!/${target}`),
       sources,
     ),
   ];
+}
+
+/**
+ * The bins npm makes of `folder`, package.json's directories.bin: all that glob's `**` finds in
+ * it, each by its path from the top. npm keys each by its file name, so of two with one name it
+ * keeps the one glob finds last; glob doesn't say which that is, so both are kept.
+ */
+function binsInFolder(project: string, folder: unknown): string[] {
+  if (typeof folder !== 'string') {
+    throw new NpmCheckError(`package.json's "directories.bin" is not text, so npm would fail to pack`);
+  }
+  const top = tidyPath(folder);
+  return globAll(path.resolve(project, top), '').map((found) => `${top}/${tidyPath(found)}`);
+}
+
+/**
+ * What glob's `**` finds below `folder`, in `top`, by path from `top`: it skips any name starting
+ * with ., and lists a link but doesn't walk into it.
+ */
+function globAll(top: string, folder: string): string[] {
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(path.join(top, folder), { withFileTypes: true });
+  } catch {
+    // Not an error: glob takes a folder it can't list, whatever the reason, as empty.
+    return [];
+  }
+  return entries
+    .filter((entry) => !entry.name.startsWith('.'))
+    .flatMap((entry) => {
+      const found = fromTop(folder, entry.name);
+      return entry.isDirectory() ? [found, ...globAll(top, found)] : [found];
+    });
 }
 
 /** The rule npm makes of `value`, package.json's `field`, turned into text as written: none if it isn't set. */
