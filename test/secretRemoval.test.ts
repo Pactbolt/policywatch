@@ -4,9 +4,10 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { baselinePath, readBaseline, saveBaseline, SettingsFileError, settingsPath } from '../src/baseline.js';
-import { appendEvent, checkHistory, type HistoryEvent } from '../src/history.js';
+import { appendEvent, checkHistory, type HistoryEntry, type HistoryEvent } from '../src/history.js';
 import { historyProblems } from '../src/historyReport.js';
 import {
+  entriesHolding,
   removeSecretRules,
   removeSecretRulesFromBaseline,
   secretsRemoved,
@@ -265,3 +266,40 @@ for (const baseline of BASELINES_LEFT) {
     assert.deepEqual(await problemsRecording(t, event), []);
   });
 }
+
+/** An entry as the log holds it. The count reads only its details, so the hashes are placeholders. */
+function logged(seq: number, type: HistoryEntry['type'], data: Record<string, unknown>): HistoryEntry {
+  const hash = 'a'.repeat(64);
+  return { v: 1, seq, at: '2026-12-15T10:00:00.000Z', type, data, prev: seq === 0 ? null : hash, hash };
+}
+
+test('each log entry holding a removed rule counts once, however many copies it holds', () => {
+  const entries = [
+    logged(0, 'history-started', { projectDir: '/projects/demo' }),
+    logged(1, 'baseline-saved', { via: 'init', permissions: { allow: [PASSWORD_RULE] } }),
+    logged(2, 'settings-checked', { result: 'drift', permissions: { allow: [PASSWORD_RULE, BEARER_RULE, PASSWORD_RULE] } }),
+    logged(3, 'watch-stopped', { by: 'q' }),
+    // A secret that wasn't removed doesn't count.
+    logged(4, 'settings-checked', { result: 'ok', permissions: { allow: ['Bash(npm test)'], deny: [URL_RULE] } }),
+    logged(5, 'settings-checked', { result: 'drift', permissions: null }),
+  ];
+  assert.equal(entriesHolding(entries, [PASSWORD_RULE, BEARER_RULE]), 2);
+});
+
+test('only a whole rule counts as a copy, not longer text holding it', () => {
+  const permissions = { allow: [`${PASSWORD_RULE} `, `Bash(sudo ${PASSWORD_RULE})`] };
+  assert.equal(entriesHolding([logged(0, 'baseline-saved', { via: 'init', permissions })], [PASSWORD_RULE]), 0);
+});
+
+test('a copy counts wherever it is in an entry, such as in what a revert replaced', () => {
+  const entries = [
+    logged(0, 'settings-restored', { via: 'revert', permissions: {}, replaced: { allow: [PASSWORD_RULE] }, corrupted: false }),
+    logged(1, 'watch-started', { permissions: {}, added: { later: [[BEARER_RULE]] } }),
+  ];
+  assert.equal(entriesHolding(entries, [PASSWORD_RULE, BEARER_RULE]), 2);
+});
+
+test('with no rules removed, or an empty log, no entry holds a copy', () => {
+  assert.equal(entriesHolding([logged(0, 'baseline-saved', { via: 'init', permissions: { allow: [PASSWORD_RULE] } })], []), 0);
+  assert.equal(entriesHolding([], [PASSWORD_RULE]), 0);
+});

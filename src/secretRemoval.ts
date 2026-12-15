@@ -10,7 +10,7 @@ import {
   writeFileAtomic,
   type Baseline,
 } from './baseline.js';
-import type { HistoryEvent } from './history.js';
+import type { HistoryEntry, HistoryEvent } from './history.js';
 import { secretKinds } from './secrets.js';
 import { SettingsSchema, type Permissions } from './types.js';
 
@@ -104,6 +104,23 @@ export function secretsRemoved(settings: SettingsRemoval, baseline: BaselineRemo
           : { result: baseline.result },
     },
   };
+}
+
+/**
+ * How many of the log's entries hold a copy of any of `rules`, wherever in
+ * their details: each such entry counts once. Only a whole rule is a copy.
+ */
+export function entriesHolding(entries: readonly HistoryEntry[], rules: readonly string[]): number {
+  const wanted = new Set(rules);
+  return entries.filter((entry) => holdsAny(entry.data, wanted)).length;
+}
+
+function holdsAny(value: unknown, rules: ReadonlySet<string>): boolean {
+  if (typeof value === 'string') {
+    return rules.has(value);
+  }
+  // Arrays too: their values are their items.
+  return typeof value === 'object' && value !== null && Object.values(value).some((item) => holdsAny(item, rules));
 }
 
 /** Which allow rules look like they hold a secret: their places from 0, the rules left, and each one's text once. */
