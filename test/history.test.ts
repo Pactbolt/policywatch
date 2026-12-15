@@ -638,6 +638,15 @@ test('an intact log has every entry in order and no problems', async (t) => {
   assert.deepEqual(await checkHistory(stateDir, PROJECT), { entries: parseEntries(lines), problems: [] });
 });
 
+test('a removal of rules that look like they hold a secret is an entry the log accepts', async (t) => {
+  const stateDir = await tempDir(t);
+  const data = { removed: 1, permissions: {}, baseline: { result: 'none' } };
+  await appendEvent(stateDir, PROJECT, { type: 'secrets-removed', data }, at);
+  const { entries, problems } = await checkHistory(stateDir, PROJECT);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(entries.map((entry) => entry.type), ['history-started', 'secrets-removed']);
+});
+
 test('a log restarted after a crash reports only the damaged line, and keeps every readable entry', async (t) => {
   const { stateDir, file } = await logOf(t, 1);
   await appendFile(file, '{"cut off');

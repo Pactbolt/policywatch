@@ -155,6 +155,30 @@ const DESCRIPTIONS: [what: string, type: HistoryEntry['type'], data: Record<stri
   ['watch stopped by q', 'watch-stopped', { by: 'q' }, 'watch stopped by q'],
   ['watch stopped by Ctrl+C', 'watch-stopped', { by: 'ctrl-c' }, 'watch stopped by Ctrl+C'],
   ['watch stopped by a signal', 'watch-stopped', { by: 'SIGHUP' }, 'watch stopped by SIGHUP'],
+  [
+    'rules removed from the settings file and the baseline',
+    'secrets-removed',
+    { removed: 2, permissions: RULES, baseline: { result: 'updated', removed: 3, permissions: RULES } },
+    'Rules that look like they hold a secret removed by scan --remove: 2 from the settings file, 3 from the baseline',
+  ],
+  [
+    'a removal that left the baseline as it was',
+    'secrets-removed',
+    { removed: 1, permissions: null, baseline: { result: 'unchanged' } },
+    'Rules that look like they hold a secret removed by scan --remove: 1 from the settings file, 0 from the baseline',
+  ],
+  [
+    'a removal with no baseline',
+    'secrets-removed',
+    { removed: 1, permissions: RULES, baseline: { result: 'none' } },
+    'Rules that look like they hold a secret removed by scan --remove: 1 from the settings file; there is no baseline',
+  ],
+  [
+    'a removal that left alone a baseline it could not check',
+    'secrets-removed',
+    { removed: 1, permissions: RULES, baseline: { result: 'unchecked' } },
+    "Rules that look like they hold a secret removed by scan --remove: 1 from the settings file; the baseline couldn't be checked, so it was left alone",
+  ],
 ];
 
 for (const [what, type, data, shown] of DESCRIPTIONS) {
@@ -170,6 +194,25 @@ const MALFORMED: [what: string, type: HistoryEntry['type'], data: Record<string,
   ['a stop by something that never stops watch', 'watch-stopped', { by: 'SIGKILL' }],
   ['a restart that does not say which line was damaged', 'history-restarted', { projectDir: PROJECT }],
   ['a restart after a line that cannot exist', 'history-restarted', { projectDir: PROJECT, damagedLine: 0 }],
+  ['a removal of fewer than no rules', 'secrets-removed', { removed: -1, permissions: null, baseline: { result: 'none' } }],
+  ['a removal of part of a rule', 'secrets-removed', { removed: 1.5, permissions: null, baseline: { result: 'none' } }],
+  ['a removal that does not say what it left in the settings', 'secrets-removed', { removed: 1, baseline: { result: 'none' } }],
+  ['a removal that does not say what happened to the baseline', 'secrets-removed', { removed: 1, permissions: null }],
+  [
+    'a removal with a baseline result policywatch never records',
+    'secrets-removed',
+    { removed: 1, permissions: null, baseline: { result: 'deleted' } },
+  ],
+  [
+    'a baseline update without the baseline it left',
+    'secrets-removed',
+    { removed: 1, permissions: null, baseline: { result: 'updated', removed: 1 } },
+  ],
+  [
+    'a baseline update of fewer than no rules',
+    'secrets-removed',
+    { removed: 1, permissions: null, baseline: { result: 'updated', removed: -1, permissions: RULES } },
+  ],
 ];
 
 for (const [what, type, data] of MALFORMED) {
@@ -322,6 +365,28 @@ test('a rule that looks like it holds a secret is hidden in the changes, but kep
     `    - Removed from 'allow': a rule that looks like it holds a secret (credential assignment)`,
   ]);
   assert.ok(formatHistoryJson(PROJECT, { entries, problems: [] }).includes('"Bash(login password=not-a-real-pass-1)"'));
+});
+
+test('a removal lists, hidden, the rules it took out of the settings file, and counts no permissions block as no rules', () => {
+  // A fake secret.
+  const saved = { allow: ['Bash(npm test)', 'Bash(login password=not-a-real-pass-1)'] };
+  const left = { allow: ['Bash(npm test)'] };
+  assert.deepEqual(
+    changesIn(
+      ['baseline-saved', { via: 'init', permissions: saved }],
+      ['secrets-removed', { removed: 1, permissions: left, baseline: { result: 'updated', removed: 1, permissions: left } }],
+      ['secrets-removed', { removed: 0, permissions: null, baseline: { result: 'unchanged' } }],
+    ),
+    [
+      'Baseline saved by init',
+      `    - Added to 'allow': "Bash(npm test)"`,
+      `    - Added to 'allow': a rule that looks like it holds a secret (credential assignment)`,
+      'Rules that look like they hold a secret removed by scan --remove: 1 from the settings file, 1 from the baseline',
+      `    - Removed from 'allow': a rule that looks like it holds a secret (credential assignment)`,
+      'Rules that look like they hold a secret removed by scan --remove: 0 from the settings file, 0 from the baseline',
+      `    - Removed from 'allow': "Bash(npm test)"`,
+    ],
+  );
 });
 
 /** A log of sound entries, as checkHistory returns it. */

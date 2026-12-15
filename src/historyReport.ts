@@ -3,6 +3,8 @@ import { comparePermissions, escapeForTerminal, formatDriftReport } from './diff
 import type { HistoryCheck, HistoryEntry } from './history.js';
 import { PermissionsSchema, type Permissions } from './types.js';
 
+const RuleCount = z.number().int().nonnegative();
+
 /**
  * Each kind of entry, with the details it must hold to be shown. These come
  * from a file, so they are checked rather than trusted. Details a later
@@ -27,6 +29,18 @@ const EventSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('settings-restored'),
     data: z.object({ via: z.enum(['revert', 'watch']), permissions: PermissionsSchema, corrupted: z.boolean() }),
+  }),
+  z.object({
+    type: z.literal('secrets-removed'),
+    // How many rules left the settings file, its permissions after, and what happened to the baseline.
+    data: z.object({
+      removed: RuleCount,
+      permissions: PermissionsSchema.nullable(),
+      baseline: z.discriminatedUnion('result', [
+        z.object({ result: z.enum(['none', 'unchecked', 'unchanged']) }),
+        z.object({ result: z.literal('updated'), removed: RuleCount, permissions: PermissionsSchema }),
+      ]),
+    }),
   }),
   z.object({ type: z.literal('watch-started'), data: z.object({ permissions: PermissionsSchema }) }),
   z.object({
@@ -82,8 +96,9 @@ export function formatHistory(project: string, entries: readonly HistoryEntry[],
 
 /**
  * The settings file's permissions an entry shows: what a baseline was saved
- * from, what a restore wrote, or what a check read, where a missing file or
- * block means no rules. Undefined when the entry says nothing about them.
+ * from, what a restore wrote, what a check read, or what a removal left, where
+ * a missing file or block means no rules. Undefined when the entry says nothing
+ * about them.
  */
 function settingsShown(event: Event): Permissions | undefined {
   switch (event.type) {
@@ -92,6 +107,8 @@ function settingsShown(event: Event): Permissions | undefined {
       return event.data.permissions;
     case 'settings-checked':
       return event.data.result === 'invalid-settings' ? undefined : (event.data.permissions ?? {});
+    case 'secrets-removed':
+      return event.data.permissions ?? {};
     default:
       return undefined;
   }
@@ -171,6 +188,8 @@ function describe(event: Event): string {
         `Settings restored by ${event.data.via === 'watch' ? 'r in watch' : 'revert'}` +
         (event.data.corrupted ? ', replacing a corrupted file' : '')
       );
+    case 'secrets-removed':
+      return `Rules that look like they hold a secret removed by scan --remove: ${describeRemoval(event.data)}`;
     case 'watch-started':
       return 'watch started';
     case 'watch-stopped':
@@ -186,4 +205,18 @@ function describeCheck({ result, permissions }: Extract<Event, { type: 'settings
     return `no permissions found, which ${result === 'ok' ? 'matches' : 'drifts from'} the baseline`;
   }
   return `they ${result === 'ok' ? 'match' : 'drift from'} the baseline`;
+}
+
+function describeRemoval({ removed, baseline }: Extract<Event, { type: 'secrets-removed' }>['data']): string {
+  const fromSettings = `${removed} from the settings file`;
+  switch (baseline.result) {
+    case 'updated':
+      return `${fromSettings}, ${baseline.removed} from the baseline`;
+    case 'unchanged':
+      return `${fromSettings}, 0 from the baseline`;
+    case 'none':
+      return `${fromSettings}; there is no baseline`;
+    case 'unchecked':
+      return `${fromSettings}; the baseline couldn't be checked, so it was left alone`;
+  }
 }

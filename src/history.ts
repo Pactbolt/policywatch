@@ -20,6 +20,7 @@ export const EVENT_TYPES = [
   'baseline-tampered',
   'settings-checked',
   'settings-restored',
+  'secrets-removed',
   'watch-started',
   'watch-stopped',
 ] as const;
