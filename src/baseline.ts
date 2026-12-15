@@ -186,7 +186,7 @@ export async function saveBaseline(
  * for revert to merge into. A missing file gives `{}`. A file that isn't a
  * JSON object also gives `{}`, with the reason as `corruption`.
  */
-async function readSettingsObject(
+export async function readSettingsObject(
   file: string,
 ): Promise<{ settings: Record<string, unknown>; corruption: string | undefined }> {
   let text: string;
@@ -273,7 +273,7 @@ async function readJsonFile<T>(
 }
 
 /** Writes through a temporary file and a rename, so no reader sees half a file. Owner-only. */
-async function writeFileAtomic(file: string, contents: string): Promise<void> {
+export async function writeFileAtomic(file: string, contents: string): Promise<void> {
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${randomBytes(6).toString('hex')}.tmp`;
   try {

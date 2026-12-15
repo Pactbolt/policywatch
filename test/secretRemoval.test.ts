@@ -1,0 +1,129 @@
+import { test, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { SettingsFileError, settingsPath } from '../src/baseline.js';
+import { removeSecretRules } from '../src/secretRemoval.js';
+
+// Every secret here is fake.
+const PASSWORD_RULE = 'Bash(login password=not-a-real-pass-1)';
+const BEARER_RULE = "Bash(curl -H 'Authorization: Bearer notarealtoken0000000000' https://example.test)";
+const URL_RULE = 'Bash(psql postgres://dev:not-a-real-pass@localhost/db)';
+
+async function tempDir(t: TestContext): Promise<string> {
+  const dir = await mkdtemp(path.join(tmpdir(), 'policywatch-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+/** A project whose `.claude/settings.local.json` holds `contents`. */
+async function project(t: TestContext, contents: string): Promise<string> {
+  const dir = await tempDir(t);
+  await mkdir(path.join(dir, '.claude'));
+  await writeFile(settingsPath(dir), contents);
+  return dir;
+}
+
+/** The text policywatch writes for `settings`. */
+function written(settings: unknown): string {
+  return `${JSON.stringify(settings, null, 2)}\n`;
+}
+
+test('allow rules holding possible secrets are removed, and the other allow rules stay in order', async (t) => {
+  const dir = await project(t, JSON.stringify({ permissions: { allow: ['Bash(npm test)', PASSWORD_RULE, 'Read(./src/**)', BEARER_RULE] } }));
+  const removal = await removeSecretRules(dir);
+  assert.equal(await readFile(settingsPath(dir), 'utf8'), written({ permissions: { allow: ['Bash(npm test)', 'Read(./src/**)'] } }));
+  assert.deepEqual(removal, {
+    settingsFile: settingsPath(dir),
+    removed: [1, 3],
+    rules: [PASSWORD_RULE, BEARER_RULE],
+    permissions: { allow: ['Bash(npm test)', 'Read(./src/**)'] },
+  });
+});
+
+test('deny and ask rules and env entries holding possible secrets are left in the file', async (t) => {
+  const settings = {
+    permissions: { allow: [PASSWORD_RULE], deny: [BEARER_RULE], ask: [URL_RULE] },
+    env: { DB_PASSWORD: 'not-a-real-pass-2' },
+  };
+  const dir = await project(t, JSON.stringify(settings));
+  const removal = await removeSecretRules(dir);
+  const after = { permissions: { allow: [], deny: [BEARER_RULE], ask: [URL_RULE] }, env: { DB_PASSWORD: 'not-a-real-pass-2' } };
+  assert.equal(await readFile(settingsPath(dir), 'utf8'), written(after));
+  assert.deepEqual(removal.removed, [0]);
+  assert.deepEqual(removal.permissions, after.permissions);
+});
+
+test("the file's other keys keep their values and their order, with permissions not first", async (t) => {
+  const settings = {
+    env: { NODE_ENV: 'development' },
+    permissions: { defaultMode: 'acceptEdits', allow: ['Bash(npm test)', PASSWORD_RULE], additionalDirectories: ['../docs'], future: { x: 1 } },
+    hooks: { PreToolUse: [] },
+  };
+  const dir = await project(t, JSON.stringify(settings));
+  await removeSecretRules(dir);
+  const after = { ...settings, permissions: { ...settings.permissions, allow: ['Bash(npm test)'] } };
+  assert.equal(await readFile(settingsPath(dir), 'utf8'), written(after));
+});
+
+test('a file whose allow rules all hold possible secrets keeps an empty allow list', async (t) => {
+  const dir = await project(t, JSON.stringify({ permissions: { allow: [PASSWORD_RULE, URL_RULE] } }));
+  const removal = await removeSecretRules(dir);
+  assert.equal(await readFile(settingsPath(dir), 'utf8'), written({ permissions: { allow: [] } }));
+  assert.deepEqual(removal.removed, [0, 1]);
+});
+
+test('a rule listed twice is removed both times, and given once among the rules removed', async (t) => {
+  const dir = await project(t, JSON.stringify({ permissions: { allow: [PASSWORD_RULE, 'Bash(npm test)', PASSWORD_RULE] } }));
+  const removal = await removeSecretRules(dir);
+  assert.equal(await readFile(settingsPath(dir), 'utf8'), written({ permissions: { allow: ['Bash(npm test)'] } }));
+  assert.deepEqual(removal.removed, [0, 2]);
+  assert.deepEqual(removal.rules, [PASSWORD_RULE]);
+});
+
+test('with no allow rule holding a possible secret, the file is left exactly as it was', async (t) => {
+  // Odd spacing and key order that a rewrite would change, and secrets only where nothing is removed.
+  const contents = `{"permissions":{"deny":["${URL_RULE}"],   "allow":["Bash(npm test)"]},\n"env":{"DB_PASSWORD":"not-a-real-pass-2"}}`;
+  const dir = await project(t, contents);
+  const removal = await removeSecretRules(dir);
+  assert.equal(await readFile(settingsPath(dir), 'utf8'), contents);
+  assert.deepEqual(removal.removed, []);
+  assert.deepEqual(removal.rules, []);
+});
+
+test('a file with no allow list, or no permissions, is left exactly as it was', async (t) => {
+  for (const contents of ['{"permissions":{"deny":[]}}', '{"env":{}}', '{}']) {
+    const dir = await project(t, contents);
+    const removal = await removeSecretRules(dir);
+    assert.equal(await readFile(settingsPath(dir), 'utf8'), contents);
+    assert.deepEqual(removal.removed, [], contents);
+  }
+});
+
+test('a missing settings file stays missing, and no .claude folder is made', async (t) => {
+  const dir = await tempDir(t);
+  const removal = await removeSecretRules(dir);
+  assert.deepEqual(removal, { settingsFile: settingsPath(dir), removed: [], rules: [], permissions: undefined });
+  assert.deepEqual(await readdir(dir), []);
+});
+
+const BAD_FILES = [
+  ['not valid JSON', `{"permissions":{"allow":["${PASSWORD_RULE}"]`, 'is not valid JSON'],
+  ['valid JSON, but not an object', `["${PASSWORD_RULE}"]`, 'is valid JSON, but not an object'],
+  ['an allow list that is not all text', `{"permissions":{"allow":["${PASSWORD_RULE}", 1]}}`, 'is not a valid Claude Code settings file'],
+  ['permissions that are not an object', `{"permissions":"${PASSWORD_RULE}"}`, 'is not a valid Claude Code settings file'],
+] as const;
+
+for (const [what, contents, says] of BAD_FILES) {
+  test(`a settings file that is ${what} is left as it was, with an error that doesn't quote it`, async (t) => {
+    const dir = await project(t, contents);
+    await assert.rejects(removeSecretRules(dir), (error: Error) => {
+      assert.ok(error instanceof SettingsFileError, String(error));
+      assert.ok(error.message.startsWith(`${settingsPath(dir)} ${says}`), error.message);
+      assert.ok(!error.message.includes('not-a-real'), error.message);
+      return true;
+    });
+    assert.equal(await readFile(settingsPath(dir), 'utf8'), contents);
+  });
+}
