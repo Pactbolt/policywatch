@@ -1,10 +1,11 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { SettingsFileError, settingsPath } from '../src/baseline.js';
-import { removeSecretRules } from '../src/secretRemoval.js';
+import { baselinePath, readBaseline, saveBaseline, SettingsFileError, settingsPath } from '../src/baseline.js';
+import { removeSecretRules, removeSecretRulesFromBaseline } from '../src/secretRemoval.js';
+import type { Permissions } from '../src/types.js';
 
 // Every secret here is fake.
 const PASSWORD_RULE = 'Bash(login password=not-a-real-pass-1)';
@@ -127,3 +128,87 @@ for (const [what, contents, says] of BAD_FILES) {
     assert.equal(await readFile(settingsPath(dir), 'utf8'), contents);
   });
 }
+
+/** A project folder, by its real path as the baseline names it, and a state folder holding its baseline of `permissions`. */
+async function baselined(t: TestContext, permissions: Permissions) {
+  const project = await realpath(await tempDir(t));
+  const stateDir = await tempDir(t);
+  await saveBaseline(stateDir, project, permissions);
+  return { project, stateDir, file: baselinePath(stateDir, project) };
+}
+
+test('a baseline loses its allow rules holding possible secrets, each copy, and keeps everything else', async (t) => {
+  const permissions = {
+    allow: [PASSWORD_RULE, 'Bash(npm test)', BEARER_RULE, PASSWORD_RULE],
+    deny: ['Read(./.env)'],
+    defaultMode: 'acceptEdits',
+    additionalDirectories: ['../docs'],
+    future: { x: 1 },
+  };
+  const { project, stateDir } = await baselined(t, permissions);
+  const removal = await removeSecretRulesFromBaseline(project, stateDir);
+  const kept = { ...permissions, allow: ['Bash(npm test)'] };
+  // Read back through its checks, so its hash was saved for the new permissions.
+  assert.deepEqual((await readBaseline(project, stateDir)).permissions, kept);
+  assert.deepEqual(removal, {
+    result: 'updated',
+    removed: [0, 2, 3],
+    rules: [PASSWORD_RULE, BEARER_RULE],
+    baseline: await readBaseline(project, stateDir),
+  });
+});
+
+test('a baseline loses them even when the settings file no longer has them, and no settings file is made', async (t) => {
+  const { project, stateDir } = await baselined(t, { allow: [PASSWORD_RULE] });
+  const removal = await removeSecretRulesFromBaseline(project, stateDir);
+  assert.deepEqual((await readBaseline(project, stateDir)).permissions, { allow: [] });
+  assert.equal(removal.result, 'updated');
+  assert.deepEqual(await readdir(project), []);
+});
+
+test('deny and ask rules holding possible secrets stay in the baseline', async (t) => {
+  const permissions = { allow: [PASSWORD_RULE], deny: [BEARER_RULE], ask: [URL_RULE] };
+  const { project, stateDir } = await baselined(t, permissions);
+  await removeSecretRulesFromBaseline(project, stateDir);
+  assert.deepEqual((await readBaseline(project, stateDir)).permissions, { allow: [], deny: [BEARER_RULE], ask: [URL_RULE] });
+});
+
+test('a baseline with no allow rule holding a possible secret is left exactly as it was', async (t) => {
+  const { project, stateDir, file } = await baselined(t, { allow: ['Bash(npm test)'], deny: [BEARER_RULE] });
+  // Spacing a rewrite would change.
+  const contents = (await readFile(file, 'utf8')).replace('\n  ', '\n\t');
+  await writeFile(file, contents);
+  assert.deepEqual(await removeSecretRulesFromBaseline(project, stateDir), { result: 'unchanged' });
+  assert.equal(await readFile(file, 'utf8'), contents);
+});
+
+test('with no baseline, none is made', async (t) => {
+  const project = await realpath(await tempDir(t));
+  const stateDir = await tempDir(t);
+  assert.deepEqual(await removeSecretRulesFromBaseline(project, stateDir), { result: 'none' });
+  assert.deepEqual(await readdir(stateDir), []);
+});
+
+const FAILING_BASELINES = [
+  ['edited, so its hash no longer matches', (text: string) => text.replace('Bash(npm test)', 'Bash(*)')],
+  ['saved for another project', (text: string) => text.replace('"projectDir": "', '"projectDir": "/elsewhere')],
+  ['not valid JSON', (text: string) => text.slice(0, -3)],
+] as const;
+
+for (const [what, damage] of FAILING_BASELINES) {
+  test(`a baseline ${what} is left as it was, with the reason, which doesn't quote it`, async (t) => {
+    const { project, stateDir, file } = await baselined(t, { allow: ['Bash(npm test)', PASSWORD_RULE] });
+    const contents = damage(await readFile(file, 'utf8'));
+    await writeFile(file, contents);
+    const removal = await removeSecretRulesFromBaseline(project, stateDir);
+    assert.equal(removal.result, 'unchecked');
+    assert.ok('reason' in removal && removal.reason.includes(file), JSON.stringify(removal));
+    assert.ok(!removal.reason.includes('not-a-real'), removal.reason);
+    assert.equal(await readFile(file, 'utf8'), contents);
+  });
+}
+
+test('a project folder that does not exist is an error, not a missing baseline', async (t) => {
+  const stateDir = await tempDir(t);
+  await assert.rejects(removeSecretRulesFromBaseline(path.join(stateDir, 'gone'), stateDir), { code: 'ENOENT' });
+});
