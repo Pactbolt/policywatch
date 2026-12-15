@@ -10,6 +10,7 @@ import {
   writeFileAtomic,
   type Baseline,
 } from './baseline.js';
+import type { HistoryEvent } from './history.js';
 import { secretKinds } from './secrets.js';
 import { SettingsSchema, type Permissions } from './types.js';
 
@@ -83,6 +84,26 @@ export async function removeSecretRulesFromBaseline(project: string, stateDir: s
   }
   const saved = await saveBaseline(stateDir, project, { ...baseline.permissions, allow: kept });
   return { result: 'updated', removed, rules, baseline: saved.baseline };
+}
+
+/**
+ * The history entry for a removal: how many rules left the settings file and
+ * the baseline, and the permissions each holds now. Never the rules removed,
+ * which would put new copies in the log, nor why a baseline couldn't be
+ * checked, which can quote the file.
+ */
+export function secretsRemoved(settings: SettingsRemoval, baseline: BaselineRemoval): HistoryEvent {
+  return {
+    type: 'secrets-removed',
+    data: {
+      removed: settings.removed.length,
+      permissions: settings.permissions ?? null,
+      baseline:
+        baseline.result === 'updated'
+          ? { result: 'updated', removed: baseline.removed.length, permissions: baseline.baseline.permissions }
+          : { result: baseline.result },
+    },
+  };
 }
 
 /** Which allow rules look like they hold a secret: their places from 0, the rules left, and each one's text once. */

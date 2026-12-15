@@ -4,7 +4,14 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { baselinePath, readBaseline, saveBaseline, SettingsFileError, settingsPath } from '../src/baseline.js';
-import { removeSecretRules, removeSecretRulesFromBaseline } from '../src/secretRemoval.js';
+import { appendEvent, checkHistory, type HistoryEvent } from '../src/history.js';
+import { historyProblems } from '../src/historyReport.js';
+import {
+  removeSecretRules,
+  removeSecretRulesFromBaseline,
+  secretsRemoved,
+  type BaselineRemoval,
+} from '../src/secretRemoval.js';
 import type { Permissions } from '../src/types.js';
 
 // Every secret here is fake.
@@ -212,3 +219,49 @@ test('a project folder that does not exist is an error, not a missing baseline',
   const stateDir = await tempDir(t);
   await assert.rejects(removeSecretRulesFromBaseline(path.join(stateDir, 'gone'), stateDir), { code: 'ENOENT' });
 });
+
+/** What history finds wrong with a log holding just `event`: nothing, if the entry fits its type. */
+async function problemsRecording(t: TestContext, event: HistoryEvent): Promise<string[]> {
+  const stateDir = await tempDir(t);
+  await appendEvent(stateDir, '/projects/demo', event);
+  return historyProblems(await checkHistory(stateDir, '/projects/demo'));
+}
+
+test("the removal's entry counts each rule that left the file and the baseline, copies too, and holds what each kept, never the rules", async (t) => {
+  const { project, stateDir } = await baselined(t, { allow: [PASSWORD_RULE, 'Read(./src/**)', PASSWORD_RULE] });
+  await mkdir(path.join(project, '.claude'));
+  const allow = ['Bash(npm test)', PASSWORD_RULE, BEARER_RULE, PASSWORD_RULE];
+  await writeFile(settingsPath(project), JSON.stringify({ permissions: { allow } }));
+  const event = secretsRemoved(await removeSecretRules(project), await removeSecretRulesFromBaseline(project, stateDir));
+  assert.deepEqual(event, {
+    type: 'secrets-removed',
+    data: {
+      removed: 3,
+      permissions: { allow: ['Bash(npm test)'] },
+      baseline: { result: 'updated', removed: 2, permissions: { allow: ['Read(./src/**)'] } },
+    },
+  });
+  assert.deepEqual(await problemsRecording(t, event), []);
+});
+
+test('a settings file with no permissions is recorded as null, with no rules removed', async (t) => {
+  const settings = await removeSecretRules(await tempDir(t));
+  assert.deepEqual(secretsRemoved(settings, { result: 'none' }).data, { removed: 0, permissions: null, baseline: { result: 'none' } });
+});
+
+const BASELINES_LEFT: BaselineRemoval[] = [
+  { result: 'none' },
+  // A reason can quote the baseline file, so it must not be recorded.
+  { result: 'unchecked', reason: `/state/baselines/x.json is not valid JSON near "${PASSWORD_RULE}"` },
+  { result: 'unchanged' },
+];
+
+for (const baseline of BASELINES_LEFT) {
+  test(`a baseline left alone (${baseline.result}) is recorded by its result alone`, async (t) => {
+    const settings = await removeSecretRules(await project(t, JSON.stringify({ permissions: { allow: [PASSWORD_RULE] } })));
+    const event = secretsRemoved(settings, baseline);
+    assert.deepEqual(event.data.baseline, { result: baseline.result });
+    assert.ok(!JSON.stringify(event).includes('not-a-real'), JSON.stringify(event));
+    assert.deepEqual(await problemsRecording(t, event), []);
+  });
+}
