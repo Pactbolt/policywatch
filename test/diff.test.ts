@@ -209,6 +209,52 @@ test('comparePermissions output escapes a key name and value that a terminal cou
   assert.doesNotMatch(report, /[\u{0}-\u{1f}\u{7f}-\u{9f}\u{2028}-\u{202e}]/u);
 });
 
+// Every secret here is fake. A token with a known prefix is joined at run time,
+// so no secret scanner mistakes this file for a leak.
+const GITHUB_TOKEN = ['gh', 'p_', 'notarealtoken00000000'].join('');
+const PASSWORD_RULE = 'Bash(login password=not-a-real-pass-1)';
+
+test('a rule added to allow that looks like it holds a secret is shown by kind, never its text', () => {
+  const report = formatDriftReport(findDrift(baseline, { ...baseline, allow: ['Bash(npm test)', PASSWORD_RULE] }));
+  assert.equal(report, `- Added to 'allow': a rule that looks like it holds a secret (credential assignment)`);
+});
+
+test('removed deny and ask rules that look like they hold a secret are hidden too, with each kind', () => {
+  const twoKinds = "Bash(curl -H 'Authorization: Bearer notarealtoken0000000000' https://dev:not-a-real-pass@example.test)";
+  const report = formatDriftReport(comparePermissions({ deny: [PASSWORD_RULE], ask: [twoKinds] }, {}));
+  assert.equal(
+    report,
+    [
+      `- Removed from 'deny': a rule that looks like it holds a secret (credential assignment)`,
+      `- Removed from 'ask': a rule that looks like it holds a secret (auth header, URL with password)`,
+    ].join('\n'),
+  );
+});
+
+test('a directory that looks like it holds a secret is shown by kind, as a directory', () => {
+  const report = formatDriftReport(comparePermissions({}, { additionalDirectories: [`../${GITHUB_TOKEN}`, '../docs'] }));
+  assert.equal(
+    report,
+    [
+      `- Added to 'additionalDirectories': a directory that looks like it holds a secret (known token prefix)`,
+      `- Added to 'additionalDirectories': "../docs"`,
+    ].join('\n'),
+  );
+});
+
+test('a changed value that looks like it holds a secret is hidden, and only that side', () => {
+  const report = formatDriftReport(
+    comparePermissions({ helper: { token: GITHUB_TOKEN } }, { helper: 'none', other: `k=${GITHUB_TOKEN}` }),
+  );
+  assert.equal(
+    report,
+    [
+      `- Changed 'helper': a value that looks like it holds a secret (known token prefix, credential assignment) → "none"`,
+      `- Changed 'other': (unset) → a value that looks like it holds a secret (known token prefix)`,
+    ].join('\n'),
+  );
+});
+
 test('escapes characters that could rewrite or hide the alert in a terminal', () => {
   const crafted = 'Read(./.env)\u{1b}[2K\u{202e}\u{9b}\u{2028}';
   const report = formatDriftReport(findDrift({ ask: [crafted] }, {}));

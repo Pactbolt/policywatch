@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { secretKinds, type SecretKind } from './secrets.js';
 import type { Permissions } from './types.js';
 
 /** One way the current permissions have loosened or moved away from the baseline. */
@@ -112,7 +113,11 @@ export function findChanges(baseline: Permissions, current: Permissions): Change
   return [...findDrift(baseline, current), ...findUnprotectedRules(baseline, current)];
 }
 
-/** One line per change, such as `- Removed from 'ask': "Read(./.env)"`. */
+/**
+ * One line per change, such as `- Removed from 'ask': "Read(./.env)"`. A rule,
+ * directory or value that looks like it holds a secret is never shown, only
+ * the kinds of secret it seems to hold.
+ */
 export function formatDriftReport(findings: readonly PermissionChange[]): string {
   return findings.map(formatFinding).join('\n');
 }
@@ -126,17 +131,35 @@ function missingFrom(source: readonly string[] = [], target: readonly string[] =
 function formatFinding(finding: PermissionChange): string {
   switch (finding.kind) {
     case 'removed':
-      return `- Removed from '${finding.field}': ${quote(finding.value)}`;
+      return `- Removed from '${finding.field}': ${listed(finding.field, finding.value)}`;
     case 'added':
-      return `- Added to '${finding.field}': ${quote(finding.value)}`;
+      return `- Added to '${finding.field}': ${listed(finding.field, finding.value)}`;
     case 'changed':
       return `- Changed '${escapeForTerminal(finding.field)}': ${quote(finding.from)} → ${quote(finding.to)}`;
   }
 }
 
-/** A value as JSON, made safe for a terminal, or `(unset)`. */
+/** A rule or directory as JSON, made safe for a terminal, judged for secrets as the scan judges it. */
+function listed(field: (typeof LIST_FIELDS)[number], value: string): string {
+  const kinds = secretKinds(value);
+  if (kinds.length > 0) {
+    return `${field === 'additionalDirectories' ? 'a directory' : 'a rule'} ${seemsSecret(kinds)}`;
+  }
+  return escapeForTerminal(JSON.stringify(value));
+}
+
+/** A value as JSON, made safe for a terminal, or `(unset)`. Its JSON is judged for secrets, as it may be any value. */
 function quote(value: unknown): string {
-  return value === undefined ? '(unset)' : escapeForTerminal(JSON.stringify(value));
+  if (value === undefined) {
+    return '(unset)';
+  }
+  const json = JSON.stringify(value);
+  const kinds = secretKinds(json);
+  return kinds.length > 0 ? `a value ${seemsSecret(kinds)}` : escapeForTerminal(json);
+}
+
+function seemsSecret(kinds: readonly SecretKind[]): string {
+  return `that looks like it holds a secret (${kinds.join(', ')})`;
 }
 
 // Text in an alert can come from a file a hook wrote. These characters could

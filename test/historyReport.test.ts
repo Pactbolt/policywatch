@@ -309,6 +309,21 @@ test('rule text a terminal could act on is escaped in the changes', () => {
   ]);
 });
 
+test('a rule that looks like it holds a secret is hidden in the changes, but kept in the JSON as stored', () => {
+  // A fake secret.
+  const permissions = { allow: ['Bash(npm test)', 'Bash(login password=not-a-real-pass-1)'] };
+  const entries = [entry(0, 'baseline-saved', { via: 'init', permissions }), entry(1, 'settings-checked', { result: 'ok', permissions: {} })];
+  assert.deepEqual(formatHistory(PROJECT, entries, 'UTC').split('\n').slice(2), [
+    '2026-12-04 10:00:00 +00:00  Baseline saved by init',
+    `    - Added to 'allow': "Bash(npm test)"`,
+    `    - Added to 'allow': a rule that looks like it holds a secret (credential assignment)`,
+    '2026-12-04 10:00:00 +00:00  Settings checked: they match the baseline',
+    `    - Removed from 'allow': "Bash(npm test)"`,
+    `    - Removed from 'allow': a rule that looks like it holds a secret (credential assignment)`,
+  ]);
+  assert.ok(formatHistoryJson(PROJECT, { entries, problems: [] }).includes('"Bash(login password=not-a-real-pass-1)"'));
+});
+
 /** A log of sound entries, as checkHistory returns it. */
 const SOUND = [
   entry(0, 'history-started', { projectDir: PROJECT }),
