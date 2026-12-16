@@ -11,10 +11,11 @@ import {
   readBaseline,
   restoreSettings,
 } from './baseline.js';
-import { checkHistory, type HistoryEvent } from './history.js';
+import { checkHistory, historyPath, type HistoryEvent } from './history.js';
 import { formatHistory, formatHistoryJson, formatHistoryProblems, historyProblems } from './historyReport.js';
-import { removalHint } from './removalReport.js';
-import { scanSettings } from './scan.js';
+import { findingsLeft, formatRemoval, removalHint, removalLeftWork } from './removalReport.js';
+import { scanSettings, type FileScan } from './scan.js';
+import { entriesHolding, removeSecretRules, removeSecretRulesFromBaseline, secretsRemoved } from './secretRemoval.js';
 import { formatScan, scanFailed } from './scanReport.js';
 import type { Permissions } from './types.js';
 import {
@@ -132,12 +133,41 @@ program
     }
   });
 
+/**
+ * `scan --remove`, after the scan's report: takes allow rules that look like
+ * they hold a secret out of the local settings file and the baseline, says what
+ * it did and what is left, and records it. It fails the command only when work
+ * is left for the user.
+ */
+async function removeSecrets(project: string, scans: readonly FileScan[]): Promise<void> {
+  const stateDir = defaultStateDir();
+  const settings = await removeSecretRules(project);
+  const baseline = await removeSecretRulesFromBaseline(project, stateDir);
+  const rules = [...settings.rules, ...(baseline.result === 'updated' ? baseline.rules : [])];
+  // With nothing removed there are no copies to count, so a log that can't be read doesn't matter.
+  const copies = rules.length === 0 ? 0 : entriesHolding((await checkHistory(stateDir, project)).entries, rules);
+  const log = historyPath(stateDir, project);
+  console.log(`\n${formatRemoval({ settings, baseline, log, copies, left: findingsLeft(scans) })}`);
+  if (removalLeftWork(scans, baseline)) {
+    process.exitCode = 1;
+  }
+  if (settings.removed.length > 0 || baseline.result === 'updated') {
+    await record(project, secretsRemoved(settings, baseline), 'The rules were removed');
+  }
+}
+
 program
   .command('scan')
   .description("Check this project's settings files for secrets in permission rules and env")
-  .action(async () => {
-    const scans = await scanSettings(await realpath(process.cwd()));
+  .option('--remove', 'Remove allow rules that look like they hold a secret from .claude/settings.local.json and the baseline')
+  .action(async (options: { remove?: boolean }) => {
+    const project = await realpath(process.cwd());
+    const scans = await scanSettings(project);
     console.log(formatScan(scans));
+    if (options.remove === true) {
+      await removeSecrets(project, scans);
+      return;
+    }
     const hint = removalHint(scans);
     if (hint !== undefined) {
       console.log(`\n${hint}`);

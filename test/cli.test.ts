@@ -1462,7 +1462,7 @@ async function scanProject(t: TestContext, files: Record<string, string>) {
 }
 
 test('--help lists scan', () => {
-  assert.match(runCli(['--help']).stdout, /^ {2}scan +Check this project's settings files for secrets/m);
+  assert.match(runCli(['--help']).stdout, /^ {2}scan \[options\] +Check this project's settings files for secrets/m);
 });
 
 test('scan lists the secrets in both settings files by place, never the secrets, offers to remove the local allow rules, records nothing, and exits 1', async (t) => {
@@ -1596,4 +1596,164 @@ test("scan exits 1 when it can't tell what a Docker build would send, and says w
     ].join('\n'),
   );
   assert.equal(scan.stderr, '');
+});
+
+// Every secret here is fake.
+const PASSWORD_RULE = 'Bash(login password=not-a-real-pass-1)';
+const BEARER_RULE = "Bash(curl -H 'Authorization: Bearer notarealtoken0000000000' https://example.test)";
+const URL_RULE = 'Bash(psql postgres://dev:not-a-real-pass@localhost/db)';
+const ROTATE = 'Rotate the secrets in the removed rules, so that any copy left anywhere is useless.';
+const WATCH_RELOAD = "If 'policywatch watch' is running, press [l] there to load the new baseline.";
+
+/** A project whose local settings hold `permissions`, with a baseline saved from them by init under a temporary HOME. */
+async function initScanProject(t: TestContext, permissions: Record<string, unknown>) {
+  const home = await tempDir(t);
+  const paths = await scanProject(t, { 'settings.local.json': JSON.stringify({ permissions }) });
+  const init = runCli(['init'], { cwd: paths.project, home });
+  assert.equal(init.status, 0, init.stderr);
+  return { home, ...paths, log: await historyFileOf(home, paths.project) };
+}
+
+/** The settings file's permissions, as it now holds them. */
+async function permissionsIn(file: string): Promise<unknown> {
+  return (JSON.parse(await readFile(file, 'utf8')) as { permissions: unknown }).permissions;
+}
+
+test('scan --help lists --remove', () => {
+  assert.match(runCli(['scan', '--help']).stdout, /^ {2}--remove +Remove allow rules that look like they hold a secret/m);
+});
+
+test('scan --remove takes allow rules holding possible secrets out of the local file and the baseline, records it, and exits 0', async (t) => {
+  const { home, project, local, shared, log } = await initScanProject(t, { allow: ['Bash(npm test)', PASSWORD_RULE], deny: ['Read(./.env)'] });
+  const scan = runCli(['scan', '--remove'], { cwd: project, home });
+  assert.equal(scan.status, 0, scan.stderr);
+  assert.equal(
+    scan.stdout,
+    [
+      `✖ Possible secrets in ${local}:`,
+      "- Rule 2 in 'allow': credential assignment",
+      `No file at ${shared}`,
+      '',
+      `✔ Removed 1 allow rule from ${local}.`,
+      '✔ Removed 1 allow rule from the baseline.',
+      WATCH_RELOAD,
+      // init's entry holds the rule it saved.
+      `The history log still holds copies of the removed rules in 1 entry. It is only on this machine: deleting ${log} removes them, along with this project's history.`,
+      ROTATE,
+      '',
+    ].join('\n'),
+  );
+  assert.equal(scan.stderr, '');
+  assert.ok(!scan.stdout.includes('not-a-real'));
+  const left = { allow: ['Bash(npm test)'], deny: ['Read(./.env)'] };
+  assert.deepEqual(await permissionsIn(local), left);
+
+  const { entries, problems } = await historyOf(home, project);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(entries.map((entry) => entry.type), ['history-started', 'baseline-saved', 'secrets-removed']);
+  assert.deepEqual(entries[2]?.data, { removed: 1, permissions: left, baseline: { result: 'updated', removed: 1, permissions: left } });
+
+  // The baseline lost the rule too, so revert can't put it back.
+  await writeFile(local, JSON.stringify({ permissions: { allow: [PASSWORD_RULE] } }));
+  assert.equal(runCli(['revert'], { cwd: project, home }).status, 0);
+  assert.deepEqual(await permissionsIn(local), left);
+});
+
+test('scan --remove leaves deny rules, env entries and the shared file to the user, says so, and exits 1', async (t) => {
+  const home = await tempDir(t);
+  const sharedText = JSON.stringify({ permissions: { allow: [URL_RULE] } });
+  const { project, local } = await scanProject(t, {
+    'settings.local.json': JSON.stringify({ permissions: { allow: [PASSWORD_RULE], deny: [BEARER_RULE] }, env: { DB_PASSWORD: 'not-a-real-pass-2' } }),
+    'settings.json': sharedText,
+  });
+  const scan = runCli(['scan', '--remove'], { cwd: project, home });
+  assert.equal(scan.status, 1, scan.stderr);
+  assert.ok(
+    scan.stdout.endsWith(
+      [
+        '',
+        `✔ Removed 1 allow rule from ${local}.`,
+        ROTATE,
+        'Left for you: 3 possible secrets listed above. Remove them by hand, then rotate them.',
+        `policywatch removes only allow rules from ${local}: removing a deny or ask rule would loosen your rules, and your setup may need an env entry.`,
+        '',
+      ].join('\n'),
+    ),
+    scan.stdout,
+  );
+  assert.equal(scan.stderr, '');
+  assert.deepEqual(JSON.parse(await readFile(local, 'utf8')), {
+    permissions: { allow: [], deny: [BEARER_RULE] },
+    env: { DB_PASSWORD: 'not-a-real-pass-2' },
+  });
+  assert.equal(await readFile(path.join(project, '.claude', 'settings.json'), 'utf8'), sharedText);
+  const { entries } = await historyOf(home, project);
+  assert.deepEqual(entries.at(-1)?.data, { removed: 1, permissions: { allow: [], deny: [BEARER_RULE] }, baseline: { result: 'none' } });
+});
+
+test('scan --remove cleans a baseline that still holds a rule already removed from the file, and records it', async (t) => {
+  const { home, project, local, shared, log } = await initScanProject(t, { allow: [PASSWORD_RULE] });
+  await writeFile(local, JSON.stringify({ permissions: { allow: [] } }));
+  const scan = runCli(['scan', '--remove'], { cwd: project, home });
+  assert.equal(scan.status, 0, scan.stderr);
+  assert.equal(
+    scan.stdout,
+    [
+      `✔ No secrets found in ${local}`,
+      `No file at ${shared}`,
+      '',
+      `Nothing removed from ${local}: no allow rule there looks like it holds a secret.`,
+      '✔ Removed 1 allow rule from the baseline.',
+      WATCH_RELOAD,
+      `The history log still holds copies of the removed rules in 1 entry. It is only on this machine: deleting ${log} removes them, along with this project's history.`,
+      ROTATE,
+      '',
+    ].join('\n'),
+  );
+  const { entries } = await historyOf(home, project);
+  assert.deepEqual(entries.at(-1)?.data, {
+    removed: 0,
+    permissions: { allow: [] },
+    baseline: { result: 'updated', removed: 1, permissions: { allow: [] } },
+  });
+});
+
+test('scan --remove counts the copies in the log of a rule it removed from the settings file alone', async (t) => {
+  const { home, project, local, log } = await initScanProject(t, { allow: [PASSWORD_RULE] });
+  // A baseline without the rule, then the rule back by hand: only init's entry holds it.
+  await writeFile(local, JSON.stringify({ permissions: {} }));
+  assert.equal(runCli(['accept'], { cwd: project, home }).status, 0);
+  await writeFile(local, JSON.stringify({ permissions: { allow: [PASSWORD_RULE] } }));
+  const scan = runCli(['scan', '--remove'], { cwd: project, home });
+  assert.equal(scan.status, 0, scan.stderr);
+  assert.ok(
+    scan.stdout.endsWith(
+      [
+        `✔ Removed 1 allow rule from ${local}.`,
+        `The history log still holds copies of the removed rules in 1 entry. It is only on this machine: deleting ${log} removes them, along with this project's history.`,
+        ROTATE,
+        '',
+      ].join('\n'),
+    ),
+    scan.stdout,
+  );
+});
+
+test('scan --remove with nothing to remove changes nothing, records nothing, and exits 0', async (t) => {
+  const { home, project, local, shared } = await initScanProject(t, { deny: ['Read(./.env)'] });
+  const before = await readFile(local, 'utf8');
+  const scan = runCli(['scan', '--remove'], { cwd: project, home });
+  assert.equal(scan.status, 0, scan.stderr);
+  assert.equal(
+    scan.stdout,
+    [
+      `✔ No secrets found in ${local}`,
+      `No file at ${shared}`,
+      '',
+      `Nothing removed from ${local}: no allow rule there looks like it holds a secret.`,
+      '',
+    ].join('\n'),
+  );
+  assert.equal(await readFile(local, 'utf8'), before);
+  assert.equal((await historyOf(home, project)).entries.length, 2);
 });
