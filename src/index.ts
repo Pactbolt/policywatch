@@ -134,6 +134,29 @@ program
   });
 
 /**
+ * How many of the history log's entries hold copies of `rules`. A log that
+ * can't be read is reported and fails the command, but the removal stands, so
+ * its report still follows, without the count.
+ */
+async function copiesInLog(stateDir: string, project: string, rules: readonly string[]): Promise<number> {
+  // With nothing removed there are no copies to count, so a log that can't be read doesn't matter.
+  if (rules.length === 0) {
+    return 0;
+  }
+  try {
+    return entriesHolding((await checkHistory(stateDir, project)).entries, rules);
+  } catch (error) {
+    if (!(error instanceof PolicywatchError)) {
+      throw error;
+    }
+    const message = `Couldn't count the copies of the removed rules in the history log: ${error.message}`;
+    console.error(formatError(new PolicywatchError(message, { cause: error })));
+    process.exitCode = 1;
+    return 0;
+  }
+}
+
+/**
  * `scan --remove`, after the scan's report: takes allow rules that look like
  * they hold a secret out of the local settings file and the baseline, says what
  * it did and what is left, and records it. It fails the command only when work
@@ -144,8 +167,7 @@ async function removeSecrets(project: string, scans: readonly FileScan[]): Promi
   const settings = await removeSecretRules(project);
   const baseline = await removeSecretRulesFromBaseline(project, stateDir);
   const rules = [...settings.rules, ...(baseline.result === 'updated' ? baseline.rules : [])];
-  // With nothing removed there are no copies to count, so a log that can't be read doesn't matter.
-  const copies = rules.length === 0 ? 0 : entriesHolding((await checkHistory(stateDir, project)).entries, rules);
+  const copies = await copiesInLog(stateDir, project, rules);
   const log = historyPath(stateDir, project);
   console.log(`\n${formatRemoval({ settings, baseline, log, copies, left: findingsLeft(scans) })}`);
   if (removalLeftWork(scans, baseline)) {

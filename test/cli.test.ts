@@ -1739,6 +1739,64 @@ test('scan --remove counts the copies in the log of a rule it removed from the s
   );
 });
 
+test('scan --remove changes nothing when the local file cannot be checked, records nothing, and exits 1', async (t) => {
+  const { home, project, local } = await initScanProject(t, { allow: [PASSWORD_RULE] });
+  const baselinesDir = path.join(home, '.policywatch', 'baselines');
+  const [baselineName] = await readdir(baselinesDir);
+  assert.ok(baselineName !== undefined);
+  const baselineFile = path.join(baselinesDir, baselineName);
+  const broken = `{"permissions": {"allow": ["${PASSWORD_RULE}"]`;
+  await writeFile(local, broken);
+  const baseline = await readFile(baselineFile, 'utf8');
+  const scan = runCli(['scan', '--remove'], { cwd: project, home });
+  assert.equal(scan.status, 1);
+  assert.ok(scan.stdout.startsWith(`⚠ Could not check ${local}: not valid JSON\n`), scan.stdout);
+  assert.ok(!scan.stdout.includes('Removed'), scan.stdout);
+  assert.equal(scan.stderr, `policywatch: ${local} is not valid JSON\n`);
+  assert.equal(await readFile(local, 'utf8'), broken);
+  assert.equal(await readFile(baselineFile, 'utf8'), baseline);
+  assert.equal((await historyOf(home, project)).entries.length, 2);
+});
+
+/** Puts a folder where the project's history log goes, so it can be neither read nor written. */
+async function breakLog(log: string): Promise<void> {
+  await rm(log);
+  await mkdir(log);
+}
+
+test('scan --remove still removes and reports when the history log cannot be read, says so, and exits 1', async (t) => {
+  const { home, project, local, log } = await initScanProject(t, { allow: [PASSWORD_RULE] });
+  await breakLog(log);
+  const scan = runCli(['scan', '--remove'], { cwd: project, home });
+  assert.equal(scan.status, 1);
+  assert.ok(
+    scan.stdout.endsWith(
+      [
+        '',
+        `✔ Removed 1 allow rule from ${local}.`,
+        '✔ Removed 1 allow rule from the baseline.',
+        WATCH_RELOAD,
+        ROTATE,
+        '',
+      ].join('\n'),
+    ),
+    scan.stdout,
+  );
+  const [uncounted, unrecorded, ...rest] = scan.stderr.split('\n');
+  assert.ok(uncounted?.startsWith(`policywatch: Couldn't count the copies of the removed rules in the history log: Could not read ${log}`), scan.stderr);
+  assert.ok(unrecorded?.startsWith("policywatch: The rules were removed, but it couldn't be recorded in the history log: "), scan.stderr);
+  assert.deepEqual(rest, ['']);
+  assert.deepEqual(await permissionsIn(local), { allow: [] });
+});
+
+test('scan --remove with nothing to remove does not read the history log, so one that cannot be read does not fail it', async (t) => {
+  const { home, project, log } = await initScanProject(t, { deny: ['Read(./.env)'] });
+  await breakLog(log);
+  const scan = runCli(['scan', '--remove'], { cwd: project, home });
+  assert.equal(scan.status, 0, scan.stderr);
+  assert.equal(scan.stderr, '');
+});
+
 test('scan --remove with nothing to remove changes nothing, records nothing, and exits 0', async (t) => {
   const { home, project, local, shared } = await initScanProject(t, { deny: ['Read(./.env)'] });
   const before = await readFile(local, 'utf8');
