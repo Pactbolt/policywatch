@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { formatRemoval, type RemovalDone } from '../src/removalReport.js';
+import { findingsLeft, formatRemoval, removalHint, removalLeftWork, type RemovalDone } from '../src/removalReport.js';
+import type { DockerAnswer, FileScan, GitAnswer, NpmAnswer } from '../src/scan.js';
 import type { BaselineRemoval, SettingsRemoval } from '../src/secretRemoval.js';
+import type { SecretFinding } from '../src/settingsSecrets.js';
 
 // A fake secret.
 const PASSWORD_RULE = 'Bash(login password=not-a-real-pass-1)';
@@ -20,9 +22,9 @@ function fromBaseline(removed: number[]): BaselineRemoval {
   return { result: 'updated', removed, rules: [PASSWORD_RULE], baseline };
 }
 
-/** The report's lines for `done`: by default, nothing removed, no baseline and no copies in the log. */
+/** The report's lines for `done`: by default, nothing removed, no baseline, no copies in the log and nothing left. */
 function report(done: Partial<RemovalDone>): string[] {
-  return formatRemoval({ settings: fromSettings([]), baseline: { result: 'none' }, log: LOG, copies: 0, ...done }).split('\n');
+  return formatRemoval({ settings: fromSettings([]), baseline: { result: 'none' }, log: LOG, copies: 0, left: 0, ...done }).split('\n');
 }
 
 const NOTHING = `Nothing removed from ${LOCAL}: no allow rule there looks like it holds a secret.`;
@@ -100,4 +102,98 @@ test('paths a terminal could act on are escaped', () => {
   const lines = report({ settings: { ...fromSettings([0]), settingsFile }, log, copies: 1 });
   assert.equal(lines[0], `✔ Removed 1 allow rule from ${escaped}.`);
   assert.ok(lines[1]?.includes('deleting /home/\\u001b[2Kdev/x.jsonl removes'), lines[1]);
+});
+
+const WHY_LEFT = `policywatch removes only allow rules from ${LOCAL}: removing a deny or ask rule would loosen your rules, and your setup may need an env entry.`;
+
+test('possible secrets the removal leaves alone are counted last, with why, and the user is asked to remove and rotate them', () => {
+  assert.deepEqual(report({ settings: fromSettings([0]), left: 2 }), [
+    `✔ Removed 1 allow rule from ${LOCAL}.`,
+    ROTATE,
+    'Left for you: 2 possible secrets listed above. Remove them by hand, then rotate them.',
+    WHY_LEFT,
+  ]);
+});
+
+test('one possible secret left is counted in the singular, even when nothing was removed', () => {
+  assert.deepEqual(report({ left: 1 }), [NOTHING, 'Left for you: 1 possible secret listed above. Remove it by hand, then rotate it.', WHY_LEFT]);
+});
+
+test('the settings file named in why some are left is escaped', () => {
+  const settings = { ...fromSettings([]), settingsFile: '/projects/\u{1b}[2Kdemo/.claude/settings.local.json' };
+  assert.ok(report({ settings, left: 1 })[2]?.startsWith('policywatch removes only allow rules from /projects/\\u001b[2Kdemo/'));
+});
+
+const SHARED = '/projects/demo/.claude/settings.json';
+const ALLOW: SecretFinding = { field: 'allow', index: 0, kinds: ['credential assignment'] };
+const DENY: SecretFinding = { field: 'deny', index: 1, kinds: ['auth header'] };
+const ASK: SecretFinding = { field: 'ask', index: 0, kinds: ['URL with password'] };
+const ENV: SecretFinding = { field: 'env', name: 'DB_PASSWORD', kinds: ['credential assignment'] };
+
+/** What git, Docker and npm say: by default, nothing worth a line. */
+interface Answers {
+  git?: GitAnswer;
+  docker?: DockerAnswer;
+  npm?: NpmAnswer;
+}
+
+function scanned(file: string, shared: boolean, findings: SecretFinding[], answers: Answers): FileScan {
+  return { file, shared, result: 'checked', findings, git: 'no repository', docker: { result: 'no docker' }, npm: { result: 'no package' }, ...answers };
+}
+
+const local = (findings: SecretFinding[], answers: Answers = {}) => scanned(LOCAL, false, findings, answers);
+const shared = (findings: SecretFinding[], answers: Answers = {}) => scanned(SHARED, true, findings, answers);
+
+const LOCAL_UNCHECKED: FileScan = {
+  file: LOCAL,
+  shared: false,
+  result: 'unchecked',
+  reason: 'not valid JSON',
+  git: 'no repository',
+  docker: { result: 'no docker' },
+  npm: { result: 'no package' },
+};
+const SHARED_MISSING: FileScan = { file: SHARED, shared: true, result: 'missing' };
+
+test('what the removal leaves is every possible secret but the allow rules in the local file', () => {
+  assert.equal(findingsLeft([local([ALLOW, DENY, ALLOW, ASK, ENV]), shared([ALLOW, ENV])]), 5);
+  assert.equal(findingsLeft([local([ALLOW, ALLOW]), shared([])]), 0);
+});
+
+test('a missing file, or one that could not be checked, leaves no possible secret to count', () => {
+  assert.equal(findingsLeft([LOCAL_UNCHECKED, SHARED_MISSING]), 0);
+});
+
+const LEFT_WORK: [what: string, scans: FileScan[], baseline: BaselineRemoval, left: boolean][] = [
+  ['only allow rules in the local file, all removed', [local([ALLOW, ALLOW]), shared([])], fromBaseline([0]), false],
+  ['no possible secrets', [local([]), SHARED_MISSING], { result: 'none' }, false],
+  ['advice from git, Docker and npm alone', [local([ALLOW], { git: 'tracked', docker: { result: 'sent', ignoreFiles: ['.dockerignore'] }, npm: { result: 'packed' } })], { result: 'unchanged' }, false],
+  ['a deny rule in the local file', [local([ALLOW, DENY])], { result: 'none' }, true],
+  ['an env entry in the local file', [local([ENV])], { result: 'none' }, true],
+  ['an allow rule in the shared file', [local([]), shared([ALLOW])], { result: 'none' }, true],
+  ['a file that could not be checked', [LOCAL_UNCHECKED], { result: 'none' }, true],
+  ['a question git could not answer', [local([ALLOW], { git: { error: 'git failed' } })], { result: 'none' }, true],
+  ['a question about Docker that could not be answered', [local([ALLOW], { docker: { error: 'bad pattern' } })], { result: 'none' }, true],
+  ['a question about npm that could not be answered', [local([ALLOW], { npm: { error: 'bad rule' } })], { result: 'none' }, true],
+  ['a baseline that could not be checked', [local([ALLOW])], { result: 'unchecked', reason: 'not valid JSON' }, true],
+];
+
+for (const [what, scans, baseline, left] of LEFT_WORK) {
+  test(`the removal ${left ? 'fails' : 'passes'} with ${what}`, () => {
+    assert.equal(removalLeftWork(scans, baseline), left);
+  });
+}
+
+test('plain scan offers the removal when the local file has allow rules holding possible secrets', () => {
+  assert.equal(removalHint([local([DENY, ALLOW]), shared([])]), `To remove the allow rules listed under ${LOCAL}: policywatch scan --remove`);
+});
+
+test('plain scan offers no removal when there is nothing it would take out', () => {
+  assert.equal(removalHint([local([DENY, ASK, ENV]), shared([ALLOW])]), undefined);
+  assert.equal(removalHint([LOCAL_UNCHECKED, SHARED_MISSING]), undefined);
+});
+
+test('the local file named in the offer is escaped', () => {
+  const scan = { ...local([ALLOW]), file: '/projects/\u{1b}[2Kdemo/.claude/settings.local.json' };
+  assert.equal(removalHint([scan]), 'To remove the allow rules listed under /projects/\\u001b[2Kdemo/.claude/settings.local.json: policywatch scan --remove');
 });
