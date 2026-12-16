@@ -1465,7 +1465,7 @@ test('--help lists scan', () => {
   assert.match(runCli(['--help']).stdout, /^ {2}scan +Check this project's settings files for secrets/m);
 });
 
-test('scan lists the secrets in both settings files by place, never the secrets, records nothing, and exits 1', async (t) => {
+test('scan lists the secrets in both settings files by place, never the secrets, offers to remove the local allow rules, records nothing, and exits 1', async (t) => {
   const home = await tempDir(t);
   const { project, local, shared } = await scanProject(t, {
     'settings.local.json': JSON.stringify({ permissions: { allow: ['Bash(npm test)', 'Bash(login password=not-a-real-pass-1)'] } }),
@@ -1480,6 +1480,8 @@ test('scan lists the secrets in both settings files by place, never the secrets,
       "- Rule 2 in 'allow': credential assignment",
       `✖ Possible secrets in ${shared}:`,
       `- Entry "ANTHROPIC_AUTH_TOKEN" in 'env': credential assignment`,
+      '',
+      `To remove the allow rules listed under ${local}: policywatch scan --remove`,
       '',
     ].join('\n'),
   );
@@ -1532,6 +1534,8 @@ test("scan says under a tracked local file that a push sends it, exits 1, and le
       '  Tracked by git, so a push sends it. If it has been pushed, treat these secrets as leaked.',
       // Not ignored, but meant to be shared and clean, so git's answer isn't worth a line.
       `✔ No secrets found in ${shared}`,
+      '',
+      `To remove the allow rules listed under ${local}: policywatch scan --remove`,
       '',
     ].join('\n'),
   );

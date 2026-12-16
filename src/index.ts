@@ -13,6 +13,7 @@ import {
 } from './baseline.js';
 import { checkHistory, type HistoryEvent } from './history.js';
 import { formatHistory, formatHistoryJson, formatHistoryProblems, historyProblems } from './historyReport.js';
+import { removalHint } from './removalReport.js';
 import { scanSettings } from './scan.js';
 import { formatScan, scanFailed } from './scanReport.js';
 import type { Permissions } from './types.js';
@@ -137,6 +138,10 @@ program
   .action(async () => {
     const scans = await scanSettings(await realpath(process.cwd()));
     console.log(formatScan(scans));
+    const hint = removalHint(scans);
+    if (hint !== undefined) {
+      console.log(`\n${hint}`);
+    }
     if (scanFailed(scans)) {
       process.exitCode = 1;
     }
