@@ -14,7 +14,8 @@ or a hook or script edits the file. policywatch keeps track of those rules for y
   when it happened, from a hash-chained log.
 - **Scan:** `policywatch scan` finds passwords and tokens saved in your settings files without
   printing them, and warns you when git, a Docker build or `npm publish` could carry a file off
-  your machine.
+  your machine. `policywatch scan --remove` takes the `allow` rules among them out of your settings
+  and the baseline.
 
 Everything runs on your machine, with no network requests and no telemetry: see [Privacy](#privacy).
 
@@ -193,6 +194,8 @@ policywatch scan
   Tracked by git, so a push sends it. If it has been pushed, treat these secrets as leaked.
   In the Docker build context, as .dockerignore doesn't leave it out. Add it there.
 ✔ No secrets found in /path/to/project/.claude/settings.json
+
+To remove the allow rules listed under /path/to/project/.claude/settings.local.json: policywatch scan --remove
 ```
 
 It checks every rule in `allow`, `deny` and `ask`, and every `env` entry, in the project's
@@ -200,7 +203,8 @@ It checks every rule in `allow`, `deny` and `ask`, and every `env` entry, in the
 (such as `ghp_` or `sk-`), passwords, tokens and keys set in a command or passed as a flag,
 `Bearer` and `Basic` credentials, URLs with a password, and long random strings. It names each one by where it
 is and what it looks like, never printing the secret itself, and exits 1 if it finds any, or if a
-file can't be checked. It only reads: it changes nothing and records nothing.
+file can't be checked. It only reads: it changes nothing and records nothing. If the local file has
+`allow` rules it could take out, it ends by saying so: see [Removing them](#removing-them).
 
 It also asks git whether each file could leave this machine, and says so under the file.
 `settings.local.json` is meant to stay on this machine, so the scan says so whenever git tracks it,
@@ -230,24 +234,69 @@ What these checks don't cover:
   one anywhere.
 
 It is a quick check, not a guarantee: it can miss a secret, and flag something that isn't one. If it
-finds a real secret, remove it from the file. If the file has ever left this machine (committed,
-pushed, shared or synced), treat the secret as leaked and rotate it. The history log may hold copies
-of the rule too: see [Privacy](#privacy).
+finds a real secret, remove it, by hand or with `scan --remove`, then rotate it. If the file has ever
+left this machine (committed, pushed, shared or synced), treat the secret as leaked. The history log
+may hold copies of the rule too: see [Privacy](#privacy).
+
+### Removing them
+
+```bash
+policywatch scan --remove
+```
+
+```
+✖ Possible secrets in /path/to/project/.claude/settings.local.json:
+- Rule 2 in 'allow': credential assignment
+- Rule 3 in 'allow': URL with password
+- Entry "DB_PASSWORD" in 'env': credential assignment
+✔ No secrets found in /path/to/project/.claude/settings.json
+
+✔ Removed 2 allow rules from /path/to/project/.claude/settings.local.json.
+✔ Removed 2 allow rules from the baseline.
+If 'policywatch watch' is running, press [l] there to load the new baseline.
+The history log still holds copies of the removed rules in 1 entry. It is only on this machine: deleting /Users/you/.policywatch/history/5fc0f6e748c5bc1be151c234beaa1dd8e52fec437ce2681151019e2648ee50c7.jsonl removes them, along with this project's history.
+Rotate the secrets in the removed rules, so that any copy left anywhere is useless.
+Left for you: 1 possible secret listed above. Remove it by hand, then rotate it.
+policywatch removes only allow rules from /path/to/project/.claude/settings.local.json: removing a deny or ask rule would loosen your rules, and your setup may need an env entry.
+```
+
+It runs the scan, then takes every `allow` rule the scan flagged out of
+`.claude/settings.local.json`. It also takes every such rule out of the project's baseline, even
+one you already removed from the file by hand, so `revert` can't put it back. Nothing else in either
+file changes. It records the removal in the history log, so
+`policywatch history` shows when the rules went, without showing the rules.
+
+It leaves the rest to you, and says how many possible secrets that is:
+
+- **`deny` and `ask` rules:** removing one would loosen your rules.
+- **`env` entries:** your setup may need them.
+- **Anything in `.claude/settings.json`:** it is shared, and policywatch changes only the file it
+  watches.
+
+The history log keeps its copies of the removed rules, so its chain of hashes stays intact. The
+report says how many entries hold them, and how to delete them: see [Privacy](#privacy).
+
+It exits 0 when every possible secret the scan found was removed and recorded. It exits 1 when
+anything is left to you: a possible secret it doesn't remove, a file or a baseline it couldn't
+check, a question git, Docker or npm couldn't answer, or a history log it couldn't read or write.
+If the local file can't be checked, it changes nothing.
 
 ## How it works
 
 - `init` and `accept` save the `permissions` block to
   `~/.policywatch/baselines/<SHA-256 of the project path>.json`, one file per project, readable only
   by you. The file holds a SHA-256 hash of the permissions, so a damaged or hand-edited baseline is
-  refused rather than trusted.
+  refused rather than trusted. `scan --remove` saves it again without the rules it removes.
 - `watch` loads the baseline once at startup and keeps it in memory. A process that rewrites the
   baseline file while `watch` is running can't change what it checks against, and triggers an alert
   of its own. Pressing `l` shows what the new file would change, and `watch` loads it only after
   you press `y`.
-- `init`, `accept` and `revert` also add an entry to the project's history log,
+- `init`, `accept`, `revert` and `scan --remove` also add an entry to the project's history log,
   `~/.policywatch/history/<SHA-256 of the project path>.jsonl`, readable only by you. Each entry is
   one line of JSON holding a full copy of the permissions at that moment. A `revert` entry also
-  holds the `permissions` block it replaced. `policywatch history` shows the log, and only reads it.
+  holds the `permissions` block it replaced. A `scan --remove` entry also holds how many rules it
+  removed, and the baseline's new permissions if it changed them. `policywatch history` shows the
+  log, and only reads it.
 - `watch` adds entries as well: when it starts and stops, for `r`, `a` and `l` then `y`, and the
   permissions it finds each time it checks the settings file, unless nothing changed since the last
   check. That includes changes that raise no alert, such as a removed `allow` rule. When the
@@ -305,8 +354,20 @@ never runs Docker or npm.
 The history log keeps every set of permissions policywatch saves, restores or finds, with no expiry. Nothing
 else from your settings file, such as `env`, is ever written to it. But permission rules can hold
 secrets themselves: when you let Claude Code always allow a command, the `allow` rule it saves can
-contain the command itself, including any token typed into it. The log then keeps that token too. To
-remove it, delete the project's file in `~/.policywatch/history/`, which deletes its history as well.
+contain the command itself, including any token typed into it. The log then keeps that token too,
+even after `scan --remove` takes the rule out of your settings. To remove it, delete the project's
+file in `~/.policywatch/history/`, which deletes its history as well.
+
+`policywatch history`, the alerts in `watch` and the list `accept` prints never show such a rule.
+They show a rule, directory or value that looks like it holds a secret, by the same checks as
+`scan`, only as what it seems to hold:
+
+```
+- Added to 'allow': a rule that looks like it holds a secret (credential assignment)
+```
+
+`policywatch history --json` is the exception: it prints every entry exactly as the log stores it,
+rules included, for scripts that need them.
 
 ## License
 
