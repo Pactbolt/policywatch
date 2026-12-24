@@ -131,7 +131,8 @@ If 'policywatch watch' is running, press [l] there to load the new baseline.
 ```
 
 It lists the changes it is approving, in the same format as the alert, including any `deny` or
-`ask` rules it starts protecting, and then saves exactly those permissions. A running `policywatch watch` keeps using the baseline it already has, and
+`ask` rules it starts protecting, and then saves exactly those permissions. If there are none, for
+example because you only removed an `allow` rule, it says so and still saves. A running `policywatch watch` keeps using the baseline it already has, and
 flags the change. Press `l` there to review the new baseline and `y` to load it, or press `a` in
 the watcher in the first place.
 

@@ -441,13 +441,31 @@ test('accept lists rules it adds to the baseline', async (t) => {
   );
 });
 
-test('accept with nothing changed just saves', async (t) => {
+test('accept with nothing changed says there is nothing to approve, then saves', async (t) => {
   const { home, project } = await initProject(t);
 
   const accept = runCli(['accept'], { cwd: project, home });
   assert.equal(accept.status, 0, accept.stderr);
-  assert.match(accept.stdout, /^. Baseline updated for .*: 1 deny, 0 ask, 0 allow rules\./);
+  assert.match(
+    accept.stdout,
+    /^Nothing to approve: the settings are no looser than the baseline\.\n. Baseline updated for .*: 1 deny, 0 ask, 0 allow rules\./,
+  );
   assert.equal(accept.stderr, '');
+});
+
+test('accept after an allow rule is removed says there is nothing to approve, and saves the baseline without it', async (t) => {
+  const { home, project, settingsFile } = await initProject(t);
+  const { permissions } = JSON.parse(SETTINGS) as { permissions: object };
+  await writeFile(settingsFile, JSON.stringify({ permissions: { ...permissions, allow: ['Bash(npm test)'] } }));
+  assert.match(runCli(['accept'], { cwd: project, home }).stdout, /: 1 deny, 0 ask, 1 allow rules\./);
+  await writeFile(settingsFile, SETTINGS);
+
+  const accept = runCli(['accept'], { cwd: project, home });
+  assert.equal(accept.status, 0, accept.stderr);
+  assert.match(
+    accept.stdout,
+    /^Nothing to approve: the settings are no looser than the baseline\.\n. Baseline updated for .*: 1 deny, 0 ask, 0 allow rules\./,
+  );
 });
 
 test('watch without a baseline exits 1 and says to run init', async (t) => {

@@ -464,7 +464,11 @@ function listenForKeys(onKey: (key: string) => void): () => void {
   };
 }
 
-/** Lists the changes `accept` is approving, or says there is no valid baseline to compare with. */
+/**
+ * Lists the changes `accept` is approving, or says there are none, or no valid
+ * baseline to compare with. None doesn't mean the rules are the same: a removed
+ * `allow` rule, say, needs no approval, so it isn't among the changes.
+ */
 export function printApprovedChanges(changes: Change[] | undefined): void {
   if (changes === undefined) {
     console.log(
@@ -473,6 +477,8 @@ export function printApprovedChanges(changes: Change[] | undefined): void {
   } else if (changes.length > 0) {
     console.log(chalk.yellow('Approving these changes:'));
     console.log(formatDriftReport(changes));
+  } else {
+    console.log('Nothing to approve: the settings are no looser than the baseline.');
   }
 }
 
