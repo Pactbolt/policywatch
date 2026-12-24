@@ -57,6 +57,14 @@ test('--help shows usage for policywatch', () => {
   assert.match(runCli(['--help']).stdout, /^Usage: policywatch/);
 });
 
+test("--help describes policywatch with package.json's description, which the README opens with too", () => {
+  const { description } = JSON.parse(readFileSync(PACKAGE_JSON_URL, 'utf8')) as { description: string };
+  const [, , described] = runCli(['--help']).stdout.split('\n');
+  assert.equal(described, description);
+  const [, , tagline] = readFileSync(new URL('../../README.md', import.meta.url), 'utf8').split('\n');
+  assert.equal(tagline, `**${description}**`);
+});
+
 test('the build leaves the CLI executable, so a command linked to it keeps working after a rebuild', async () => {
   // The test script builds first, so this is the file a fresh build wrote.
   assert.equal(((await stat(CLI_PATH)).mode & 0o777).toString(8), '755');

@@ -33,17 +33,14 @@ import {
 // so package.json is two directories up.
 const PACKAGE_JSON_URL = new URL('../../package.json', import.meta.url);
 
-function readPackageVersion(): string {
+/** A text field of policywatch's own package.json, so `--version` and `--help` always match the package. */
+function readPackageField(field: 'version' | 'description'): string {
   const parsed: unknown = JSON.parse(readFileSync(PACKAGE_JSON_URL, 'utf8'));
-  if (
-    typeof parsed === 'object' &&
-    parsed !== null &&
-    'version' in parsed &&
-    typeof parsed.version === 'string'
-  ) {
-    return parsed.version;
+  const value: unknown = typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>)[field] : undefined;
+  if (typeof value === 'string') {
+    return value;
   }
-  throw new Error(`policywatch: no "version" string in ${PACKAGE_JSON_URL.pathname}`);
+  throw new Error(`policywatch: no "${field}" string in ${PACKAGE_JSON_URL.pathname}`);
 }
 
 function ruleCounts(permissions: Permissions): string {
@@ -64,8 +61,8 @@ async function record(project: string, event: HistoryEvent, done: string): Promi
 
 const program = new Command()
   .name('policywatch')
-  .description('Detects and reverts unauthorised changes to Claude Code permission rules.')
-  .version(readPackageVersion());
+  .description(readPackageField('description'))
+  .version(readPackageField('version'));
 
 program
   .command('init')
