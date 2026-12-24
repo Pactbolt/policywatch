@@ -19,8 +19,9 @@ or a hook or script edits the file. policywatch keeps track of those rules for y
 
 Everything runs on your machine, with no network requests and no telemetry: see [Privacy](#privacy).
 
-**Status:** early development. It works and has a full test suite, but its commands may still
-change before 1.0. What changed in each version is in the [changelog](CHANGELOG.md).
+**Status:** early development. It works and has a full test suite, but it isn't on npm yet, and its
+commands may still change before 1.0. What changed in each version is in the
+[changelog](CHANGELOG.md).
 
 When the rules get looser, `watch` shows an alert like this:
 
@@ -59,13 +60,8 @@ rules with one command. It is a tripwire, not a sandbox: read [Limitations](#lim
 
 ## Install
 
-Requires Node.js 22.22 or newer.
-
-```bash
-npm install -g policywatch
-```
-
-Or from source:
+Requires Node.js 22.22 or newer. policywatch isn't on npm yet, so if you find a package with this
+name there, it isn't this one. Install it from source:
 
 ```bash
 git clone https://github.com/Pactbolt/cli.git policywatch && cd policywatch

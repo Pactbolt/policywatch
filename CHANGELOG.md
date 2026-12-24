@@ -3,7 +3,7 @@
 Every release of policywatch, newest first. Versions follow [semantic versioning](https://semver.org/):
 until 1.0, a minor version may change how a command works.
 
-## 0.1.0 (2026-12-17)
+## 0.1.0 (unreleased)
 
 The first release. Requires Node.js 22.22 or newer.
 
